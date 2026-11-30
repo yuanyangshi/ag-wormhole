@@ -1216,5 +1216,308 @@ suite('Resilience & Stability Unit Tests', function (this: Mocha.Suite) {
             '&lt;script&gt;alert(&quot;x&quot;) &amp; &#39;y&#39;&lt;/script&gt;'
         );
     });
+
+    test('TunnelManager.parseSshConfigGOutput canonicalizes multiple SSH aliases for the same physical host', () => {
+        const sshG1 = 'user example-user\nhostname 192.0.2.10\nport 2222\n';
+        const sshG2 = 'User EXAMPLE-USER\nHostName 192.0.2.10\nPort 2222\n';
+        assert.strictEqual(
+            TunnelManager.parseSshConfigGOutput(sshG1, 'remote-host'),
+            'example-user@192.0.2.10:2222'
+        );
+        assert.strictEqual(
+            TunnelManager.parseSshConfigGOutput(sshG2, 'remote-host-lan'),
+            'example-user@192.0.2.10:2222'
+        );
+        assert.strictEqual(
+            TunnelManager.parseSshConfigGOutput('', 'FallbackAlias'),
+            'fallbackalias'
+        );
+    });
+
+    test('TunnelManager.discoverLocalProxyPort respects socks5 proxyType', async () => {
+        const socksSockets: net.Socket[] = [];
+        const socksServer = net.createServer((sock) => {
+            socksSockets.push(sock);
+            sock.once('data', (buf) => {
+                if (buf[0] === 0x05) {
+                    sock.write(Buffer.from([0x05, 0x00]));
+                } else {
+                    sock.destroy();
+                }
+            });
+        });
+        await new Promise<void>((res) => socksServer.listen(0, '127.0.0.1', () => res()));
+        const socksPort = (socksServer.address() as net.AddressInfo).port;
+
+        // Bind a closed/unreachable preferred port so discovery scans candidatePorts
+        const tmp = net.createServer();
+        await new Promise<void>((res) => tmp.listen(0, '127.0.0.1', () => res()));
+        const deadPort = (tmp.address() as net.AddressInfo).port;
+        await new Promise<void>((res) => tmp.close(() => res()));
+
+        try {
+            const discovered = await TunnelManager.discoverLocalProxyPort(deadPort, 'socks5', [socksPort]);
+            assert.strictEqual(discovered, socksPort);
+        } finally {
+            for (const s of socksSockets) {
+                s.destroy();
+            }
+            await new Promise<void>((res) => socksServer.close(() => res()));
+        }
+    });
+
+    test('IngressRelay cools down blackhole candidate so subsequent requests bypass it immediately', async function (this: Mocha.Context) {
+        this.timeout(10000);
+        const relay = IngressRelay.getInstance();
+        let blackholeHits = 0;
+        const blackholeSockets: net.Socket[] = [];
+        const blackholeServer = net.createServer((sock) => {
+            blackholeHits++;
+            blackholeSockets.push(sock);
+            sock.resume();
+            // Half-open blackhole: never sends any data back
+        });
+
+        const healthySockets: net.Socket[] = [];
+        const healthyServer = net.createServer((sock) => {
+            healthySockets.push(sock);
+            sock.on('data', () => {
+                sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            });
+        });
+
+        await new Promise<void>((res) => blackholeServer.listen(0, '127.0.0.1', () => res()));
+        await new Promise<void>((res) => healthyServer.listen(0, '127.0.0.1', () => res()));
+        const blackholePort = (blackholeServer.address() as net.AddressInfo).port;
+        const healthyPort = (healthyServer.address() as net.AddressInfo).port;
+
+        const tmpListen = net.createServer();
+        await new Promise<void>((res) => tmpListen.listen(0, '127.0.0.1', () => res()));
+        const listenPort = (tmpListen.address() as net.AddressInfo).port;
+        await new Promise<void>((res) => tmpListen.close(() => res()));
+
+        const sendConnect = () => new Promise<string>((resolve, reject) => {
+            const client = net.connect(listenPort, '127.0.0.1', () => {
+                client.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n');
+            });
+            client.setTimeout(5000);
+            client.once('data', (d) => {
+                client.destroy();
+                resolve(d.toString());
+            });
+            client.once('error', reject);
+            client.once('timeout', () => {
+                client.destroy();
+                reject(new Error('timeout'));
+            });
+        });
+
+        try {
+            assert.strictEqual(await relay.startRelay(listenPort, blackholePort, [blackholePort, healthyPort]), true);
+
+            // First request hits blackholePort, fails over to healthyPort, and places blackholePort on cooldown
+            const res1 = await sendConnect();
+            assert.ok(res1.includes('200 Connection Established'));
+            const hitsAfterFirst = blackholeHits;
+            assert.ok(hitsAfterFirst >= 1);
+
+            // Force targetPort back to blackholePort to simulate a stale preference; cooldown should still push healthyPort first
+            relay.updateTargetPort(blackholePort);
+            const t0 = Date.now();
+            const res2 = await sendConnect();
+            const elapsedMs = Date.now() - t0;
+            assert.ok(res2.includes('200 Connection Established'));
+            assert.strictEqual(blackholeHits, hitsAfterFirst, 'Cooled-down blackhole port should not be hit again');
+            assert.ok(elapsedMs < 800, `Expected fast bypass via healthy port, took ${elapsedMs}ms`);
+        } finally {
+            await relay.stopRelay();
+            for (const s of [...blackholeSockets, ...healthySockets]) {
+                s.destroy();
+            }
+            await new Promise<void>((res) => blackholeServer.close(() => res()));
+            await new Promise<void>((res) => healthyServer.close(() => res()));
+        }
+    });
+
+    test('TunnelManager.parseKeeperForwardSpec and isKeeperSpecMatching validate keeper port bindings', () => {
+        const matchingCmd = 'ssh.exe -F C:\\Users\\example-user\\.ssh\\config.wormhole.keeper -N -T -R 7898:127.0.0.1:7895 remote-host';
+        const attachedCmd = 'ssh -N -T -R7898:localhost:7895 remote-host';
+        const boundAddrCmd = 'ssh -N -T -R 127.0.0.1:7898:127.0.0.1:7895 remote-host';
+        const staleCmd = 'ssh.exe -F C:\\Users\\example-user\\.ssh\\config.wormhole.keeper -N -T -R 7893:127.0.0.1:7895 remote-host';
+        const wrongLocalCmd = 'ssh.exe -N -T -R 7898:127.0.0.1:7890 remote-host';
+
+        assert.deepStrictEqual(TunnelManager.parseKeeperForwardSpec(matchingCmd), { remotePort: 7898, localPort: 7895 });
+        assert.deepStrictEqual(TunnelManager.parseKeeperForwardSpec(attachedCmd), { remotePort: 7898, localPort: 7895 });
+        assert.deepStrictEqual(TunnelManager.parseKeeperForwardSpec(boundAddrCmd), { remotePort: 7898, localPort: 7895 });
+
+        assert.strictEqual(
+            TunnelManager.isKeeperSpecMatching(TunnelManager.parseKeeperForwardSpec(matchingCmd) ?? undefined, 7895, 7895),
+            true
+        );
+        assert.strictEqual(
+            TunnelManager.isKeeperSpecMatching(TunnelManager.parseKeeperForwardSpec(staleCmd) ?? undefined, 7895, 7895),
+            false
+        );
+        assert.strictEqual(
+            TunnelManager.isKeeperSpecMatching(TunnelManager.parseKeeperForwardSpec(wrongLocalCmd) ?? undefined, 7895, 7895),
+            false
+        );
+
+        const parsedKeeper = TunnelManager.parseSshCommandDestination(
+            'ssh.exe -F C:\\Users\\example-user\\.ssh\\config.wormhole.keeper -N -T -R 7898:127.0.0.1:7895 remote-host'
+        );
+        assert.deepStrictEqual(parsedKeeper, { host: 'remote-host', isKeeper: true });
+    });
+
+    test('IngressRelay absorbs transient EADDRINUSE during peer teardown and binds once port is released', async function (this: Mocha.Context) {
+        this.timeout(10000);
+        const relay = IngressRelay.getInstance();
+
+        const getFreePort = async (): Promise<number> => {
+            const s = net.createServer();
+            await new Promise<void>((res) => s.listen(0, '127.0.0.1', () => res()));
+            const p = (s.address() as net.AddressInfo).port;
+            await new Promise<void>((res) => s.close(() => res()));
+            return p;
+        };
+
+        const listenPort = await getFreePort();
+        const peerOccupier = net.createServer((sock) => sock.destroy());
+        await new Promise<void>((res) => peerOccupier.listen(listenPort, '127.0.0.1', () => res()));
+
+        const targetServer = net.createServer((sock) => {
+            sock.on('data', (d) => sock.write(`HANDOVER_OK_${d.toString()}`));
+        });
+        await new Promise<void>((res) => targetServer.listen(0, '127.0.0.1', () => res()));
+        const targetPort = (targetServer.address() as net.AddressInfo).port;
+
+        // Release listenPort after ~180ms to simulate closing peer IDE releasing socket
+        const releaseTimer = setTimeout(() => {
+            peerOccupier.close();
+        }, 180);
+
+        try {
+            const started = await relay.startRelay(listenPort, targetPort, [targetPort]);
+            assert.strictEqual(started, true);
+            assert.strictEqual(relay.isRelaying(), true);
+
+            const client = new net.Socket();
+            const response = await new Promise<string>((resolve, reject) => {
+                client.connect(listenPort, '127.0.0.1', () => {
+                    client.write('PING');
+                });
+                client.on('data', (chunk) => {
+                    client.destroy();
+                    resolve(chunk.toString());
+                });
+                client.on('error', reject);
+            });
+            assert.strictEqual(response, 'HANDOVER_OK_PING');
+        } finally {
+            clearTimeout(releaseTimer);
+            await relay.stopRelay();
+            await new Promise<void>((res) => peerOccupier.close(() => res()));
+            await new Promise<void>((res) => targetServer.close(() => res()));
+        }
+    });
+
+    test('IngressRelay.stopRelay resolves promptly with open idle client sockets and allows restart', async function (this: Mocha.Context) {
+        this.timeout(10000);
+        const relay = IngressRelay.getInstance();
+
+        const getFreePort = async (): Promise<number> => {
+            const s = net.createServer();
+            await new Promise<void>((res) => s.listen(0, '127.0.0.1', () => res()));
+            const p = (s.address() as net.AddressInfo).port;
+            await new Promise<void>((res) => s.close(() => res()));
+            return p;
+        };
+
+        const listenPort = await getFreePort();
+        const targetPort = await getFreePort();
+        const idleClient = new net.Socket();
+
+        try {
+            assert.strictEqual(await relay.startRelay(listenPort, targetPort, [targetPort]), true);
+            await new Promise<void>((resolve, reject) => {
+                idleClient.connect(listenPort, '127.0.0.1', () => resolve());
+                idleClient.once('error', reject);
+            });
+
+            const t0 = Date.now();
+            await relay.stopRelay();
+            const elapsedMs = Date.now() - t0;
+            assert.ok(elapsedMs < 1000, `stopRelay should not deadlock on open client sockets, took ${elapsedMs}ms`);
+            assert.strictEqual(relay.isRelaying(), false);
+
+            // Verify transitionChain is unblocked and subsequent startRelay succeeds
+            assert.strictEqual(await relay.startRelay(listenPort, targetPort, [targetPort]), true);
+            assert.strictEqual(relay.isRelaying(), true);
+        } finally {
+            idleClient.destroy();
+            await relay.stopRelay();
+        }
+    });
+
+    test('TunnelManager.parseSshCommandDestination ignores ProxyJump ssh -W transport commands', () => {
+        assert.strictEqual(
+            TunnelManager.parseSshCommandDestination('ssh -W [remote-host]:22 bastion-host'),
+            null
+        );
+        assert.strictEqual(
+            TunnelManager.parseSshCommandDestination('ssh.exe -Wremote-host:22 bastion-host'),
+            null
+        );
+    });
+
+    test('Provisioner.formatProxyEnvContent uses socks5h:// for SOCKS5 and http:// for HTTP', () => {
+        const socksEnv = Provisioner.formatProxyEnvContent('127.0.0.1', 7895, 'socks5');
+        assert.strictEqual(socksEnv.includes('export http_proxy="socks5h://127.0.0.1:7895"'), true);
+        assert.strictEqual(socksEnv.includes('export https_proxy="socks5h://127.0.0.1:7895"'), true);
+        assert.strictEqual(socksEnv.includes('export all_proxy="socks5h://127.0.0.1:7895"'), true);
+        assert.strictEqual(socksEnv.includes('http://'), false);
+
+        const httpEnv = Provisioner.formatProxyEnvContent('127.0.0.1', 7895, 'http');
+        assert.strictEqual(httpEnv.includes('export http_proxy="http://127.0.0.1:7895"'), true);
+        assert.strictEqual(httpEnv.includes('export all_proxy="http://127.0.0.1:7895"'), true);
+    });
+
+    test('TunnelManager.writeKeeperSshConfig writes sanitized config atomically and avoids redundant rewrites', () => {
+        const os = require('os');
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-wormhole-keeper-cfg-'));
+        try {
+            const mainCfgPath = path.join(tempDir, 'config');
+            fs.writeFileSync(
+                mainCfgPath,
+                [
+                    'Include config.wormhole',
+                    'Host remote-host',
+                    '    HostName 192.0.2.10',
+                    '    User example-user',
+                    '    RemoteForward 7895 127.0.0.1:7895',
+                    '    ControlMaster auto'
+                ].join('\n'),
+                'utf-8'
+            );
+
+            const keeperPath1 = TunnelManager.writeKeeperSshConfig(mainCfgPath, tempDir);
+            assert.ok(keeperPath1 && fs.existsSync(keeperPath1));
+            const content = fs.readFileSync(keeperPath1, 'utf-8');
+            assert.strictEqual(content.includes('config.wormhole'), false);
+            assert.strictEqual(content.includes('RemoteForward'), false);
+            assert.strictEqual(content.includes('ControlMaster'), false);
+            assert.strictEqual(content.includes('HostName 192.0.2.10'), true);
+
+            const mtime1 = fs.statSync(keeperPath1).mtimeMs;
+            const keeperPath2 = TunnelManager.writeKeeperSshConfig(mainCfgPath, tempDir);
+            assert.strictEqual(keeperPath2, keeperPath1);
+            assert.strictEqual(fs.statSync(keeperPath1).mtimeMs, mtime1, 'Unchanged config should not be rewritten');
+
+            const leftovers = fs.readdirSync(tempDir).filter((f) => f.endsWith('.tmp'));
+            assert.strictEqual(leftovers.length, 0);
+        } finally {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+        }
+    });
 });
 

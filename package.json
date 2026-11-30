@@ -102,9 +102,9 @@
         },
         "ag-wormhole.localProxyPort": {
           "type": "number",
-          "default": 7890,
+          "default": 7895,
           "scope": "application",
-          "description": "Local proxy port on your computer (e.g. 7890). Only used when enableLocalForwarding is true."
+          "description": "Local proxy port on your computer (e.g. 7895). Only used when enableLocalForwarding is true."
         },
         "ag-wormhole.remoteProxyHost": {
           "type": "string",
@@ -114,7 +114,7 @@
         },
         "ag-wormhole.remoteProxyPort": {
           "type": "number",
-          "default": 7890,
+          "default": 7895,
           "scope": "machine-overridable",
           "description": "The port on the remote server used as the proxy gateway."
         },

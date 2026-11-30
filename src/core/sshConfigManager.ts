@@ -15,6 +15,7 @@ import { logger } from '../shared/logger';
 
 export class SSHConfigManager {
     private static customSSHDir?: string;
+    private static updateChain: Promise<void> = Promise.resolve();
 
     public static setCustomSSHDir(dir?: string): void {
         SSHConfigManager.customSSHDir = dir;
@@ -32,10 +33,41 @@ export class SSHConfigManager {
         return path.join(SSHConfigManager.getSSHDir(), WORMHOLE_SSH_CONFIG_FILENAME);
     }
 
+    private static async atomicWriteFile(targetPath: string, content: string): Promise<void> {
+        const tempPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        try {
+            await fs.writeFile(tempPath, content, 'utf-8');
+            for (let attempt = 0; attempt < 5; attempt++) {
+                try {
+                    await fs.rename(tempPath, targetPath);
+                    return;
+                } catch (err: unknown) {
+                    const code = (err as { code?: string }).code;
+                    if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
+                        await new Promise((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+                        continue;
+                    }
+                    throw err;
+                }
+            }
+        } catch (err) {
+            await fs.unlink(tempPath).catch(() => {});
+            throw err;
+        }
+    }
+
     /**
      * Atomically update the SSH config files using the Include directive.
      */
     public static async updateConfigFile(remotePort: number, localPort: number, enable: boolean): Promise<void> {
+        const run = SSHConfigManager.updateChain.then(() =>
+            SSHConfigManager.updateConfigFileInternal(remotePort, localPort, enable)
+        );
+        SSHConfigManager.updateChain = run.catch(() => {});
+        return run;
+    }
+
+    private static async updateConfigFileInternal(remotePort: number, localPort: number, enable: boolean): Promise<void> {
         const mainConfigPath = SSHConfigManager.getMainConfigPath();
         const wormholeConfigPath = SSHConfigManager.getWormholeConfigPath();
         const sshDir = SSHConfigManager.getSSHDir();
@@ -71,9 +103,7 @@ export class SSHConfigManager {
                     '',
                 ].join('\n');
 
-                const tempConfigPath = `${wormholeConfigPath}.tmp`;
-                await fs.writeFile(tempConfigPath, content, 'utf-8');
-                await fs.rename(tempConfigPath, wormholeConfigPath);
+                await SSHConfigManager.atomicWriteFile(wormholeConfigPath, content);
                 logger.log(`Updated sub-config: ${wormholeConfigPath}`, true);
 
                 // 2. Ensure Include line is present in the main ssh config
@@ -84,12 +114,21 @@ export class SSHConfigManager {
                     // File may not exist yet, which is fine
                 }
 
+                const includeRegex = /^.*Include\s+.*config\.wormhole.*(\r?\n)?/gim;
                 if (!/Include\s+.*config\.wormhole/i.test(mainContent)) {
                     mainContent = `${WORMHOLE_SSH_INCLUDE_LINE}\n${mainContent}`;
-                    const tempMainPath = `${mainConfigPath}.tmp`;
-                    await fs.writeFile(tempMainPath, mainContent, 'utf-8');
-                    await fs.rename(tempMainPath, mainConfigPath);
+                    await SSHConfigManager.atomicWriteFile(mainConfigPath, mainContent);
                     logger.log(`Appended Include directive to ${mainConfigPath}`, true);
+                } else {
+                    // Ensure Include directive is placed at top-level global scope (before any Host/Match block)
+                    const includeIdx = mainContent.search(/Include\s+.*config\.wormhole/i);
+                    const firstBlockIdx = mainContent.search(/^\s*(Host|Match)\s+/im);
+                    if (firstBlockIdx !== -1 && includeIdx > firstBlockIdx) {
+                        const cleaned = mainContent.replace(includeRegex, '');
+                        mainContent = `${WORMHOLE_SSH_INCLUDE_LINE}\n${cleaned}`;
+                        await SSHConfigManager.atomicWriteFile(mainConfigPath, mainContent);
+                        logger.log(`Moved Include directive to top-level global scope in ${mainConfigPath}`, true);
+                    }
                 }
             } else {
                 // 1. Remove Include line from main config
@@ -97,9 +136,7 @@ export class SSHConfigManager {
                     let mainContent = await fs.readFile(mainConfigPath, 'utf-8');
                     if (/Include\s+.*config\.wormhole/i.test(mainContent)) {
                         mainContent = mainContent.replace(/^.*Include\s+.*config\.wormhole.*(\r?\n)?/gim, '');
-                        const tempMainPath = `${mainConfigPath}.tmp`;
-                        await fs.writeFile(tempMainPath, mainContent, 'utf-8');
-                        await fs.rename(tempMainPath, mainConfigPath);
+                        await SSHConfigManager.atomicWriteFile(mainConfigPath, mainContent);
                         logger.log(`Removed Include directive from ${mainConfigPath}`, true);
                     }
                 } catch {

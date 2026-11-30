@@ -16,6 +16,8 @@ export class IngressRelay {
     private listeningPort?: number;
     private targetPort?: number;
     private candidatePorts: number[] = [];
+    private candidateCooldownUntil = new Map<number, number>();
+    private activeClientSockets = new Set<net.Socket>();
     private transitionChain: Promise<void> = Promise.resolve();
 
     private readonly maxRounds = 40;
@@ -23,6 +25,7 @@ export class IngressRelay {
     private readonly baseRetryDelayMs = 150;
     private readonly maxPreBufferBytes = 262144;
     private readonly firstResponseTimeoutMs = 1200;
+    private readonly candidateCooldownMs = 8000;
 
     private constructor() {}
 
@@ -218,7 +221,21 @@ export class IngressRelay {
         if (set.size === 0 && defaultTarget > 0 && defaultTarget <= 65535) {
             set.add(defaultTarget);
         }
-        return Array.from(set);
+        const now = Date.now();
+        const healthy: number[] = [];
+        const cooledDown: number[] = [];
+        for (const port of set) {
+            const until = this.candidateCooldownUntil.get(port);
+            if (until && until > now) {
+                cooledDown.push(port);
+            } else {
+                if (until) {
+                    this.candidateCooldownUntil.delete(port);
+                }
+                healthy.push(port);
+            }
+        }
+        return [...healthy, ...cooledDown];
     }
 
     /**
@@ -255,13 +272,13 @@ export class IngressRelay {
 
         await this.stopRelayInternal();
 
-        for (let bindAttempt = 0; bindAttempt < 6; bindAttempt++) {
+        for (let bindAttempt = 0; bindAttempt < 10; bindAttempt++) {
             const bound = await this.tryBindRelayServer(listenPort, targetPort);
             if (bound) {
                 return true;
             }
-            if (bindAttempt < 5) {
-                await new Promise((r) => setTimeout(r, 25));
+            if (bindAttempt < 9) {
+                await new Promise((r) => setTimeout(r, 50));
             }
         }
         return false;
@@ -270,6 +287,7 @@ export class IngressRelay {
     private tryBindRelayServer(listenPort: number, targetPort: number): Promise<boolean> {
         return new Promise((resolve) => {
             const server = net.createServer({ pauseOnConnect: true, allowHalfOpen: true }, (clientSocket) => {
+                this.activeClientSockets.add(clientSocket);
                 clientSocket.setNoDelay(true);
                 clientSocket.setKeepAlive(true, 15000);
 
@@ -313,12 +331,16 @@ export class IngressRelay {
                 clientSocket.on('data', onClientInitialData);
                 clientSocket.resume();
 
+                let currentRoundPorts = this.getOrderedCandidatePorts(targetPort, listenPort);
                 const tryHuntAndConnect = (candidateIdx: number) => {
                     if (clientSocket.destroyed || isPiped) {
                         return;
                     }
 
-                    const orderedPorts = this.getOrderedCandidatePorts(targetPort, listenPort);
+                    if (candidateIdx === 0) {
+                        currentRoundPorts = this.getOrderedCandidatePorts(targetPort, listenPort);
+                    }
+                    const orderedPorts = currentRoundPorts;
                     if (candidateIdx >= orderedPorts.length) {
                         round++;
                         const elapsedMs = Date.now() - connectStartMs;
@@ -370,6 +392,7 @@ export class IngressRelay {
                         isConnectedToCandidate = true;
                         isPiped = true;
                         this.targetPort = candidatePort;
+                        this.candidateCooldownUntil.delete(candidatePort);
 
                         clientSocket.removeListener('data', onClientInitialData);
                         clientPreBuffer.length = 0;
@@ -382,6 +405,7 @@ export class IngressRelay {
                     };
 
                     const onCandidateFail = () => {
+                        this.candidateCooldownUntil.set(candidatePort, Date.now() + this.candidateCooldownMs);
                         if (graceTimer) {
                             clearTimeout(graceTimer);
                             graceTimer = null;
@@ -501,6 +525,7 @@ export class IngressRelay {
                 };
 
                 const cleanupClient = () => {
+                    this.activeClientSockets.delete(clientSocket);
                     clearResponseTimer();
                     clientPreBuffer.length = 0;
                     if (activeTargetSocket && !activeTargetSocket.destroyed) {
@@ -546,13 +571,35 @@ export class IngressRelay {
 
     private async stopRelayInternal(): Promise<void> {
         await this.releaseStandbyGuard();
+        this.candidateCooldownUntil.clear();
+        for (const sock of this.activeClientSockets) {
+            if (!sock.destroyed) {
+                sock.destroy();
+            }
+        }
+        this.activeClientSockets.clear();
         if (this.server) {
             const s = this.server;
             this.server = undefined;
             this.listeningPort = undefined;
             this.targetPort = undefined;
             await new Promise<void>((resolve) => {
-                s.close(() => resolve());
+                let settled = false;
+                const done = () => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    resolve();
+                };
+                const safetyTimer = setTimeout(done, 500);
+                if (typeof safetyTimer.unref === 'function') {
+                    safetyTimer.unref();
+                }
+                s.close(() => {
+                    clearTimeout(safetyTimer);
+                    done();
+                });
             });
             logger.log('IngressRelay stopped.', false);
         }

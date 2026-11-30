@@ -62,8 +62,10 @@ export interface TrafficStats {
 
 export interface LanguageServerProcessInfo {
     pid: number;
+    ppid?: number;
     isPersistent: boolean;
     isUsingProxy: boolean;
+    proxyPort?: number;
     runtimeType?: 'legacy' | 'agy';
 }
 

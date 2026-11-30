@@ -14,7 +14,10 @@ import {
     CFG_ENABLE_LOCAL_FORWARDING,
     CFG_LOCAL_PROXY_PORT,
     CFG_REMOTE_PROXY_PORT,
-    DEFAULT_PROXY_PORT
+    CFG_PROXY_TYPE,
+    DEFAULT_PROXY_PORT,
+    DEFAULT_PROXY_TYPE,
+    KEEPER_PORT_OFFSET
 } from '../shared/constants';
 
 const execAsync = promisify(exec);
@@ -32,6 +35,7 @@ export class TunnelManager {
     private static keeperRetryTimers = new Map<string, NodeJS.Timeout>();
     private static isShuttingDownKeepers = false;
     private static activeKeeperForwardSpec = '';
+    private static canonicalTargetCache = new Map<string, { target: string; expiresAt: number }>();
 
     /**
      * Determine whether the keeper forwarding specification (`localPort->remotePort`)
@@ -199,11 +203,12 @@ export class TunnelManager {
      */
     public static async discoverLocalProxyPort(
         preferredPort: number,
-        candidatePorts: number[] = [7890, 7897, 10809, 10808, 2080, 1080]
+        proxyType: string = DEFAULT_PROXY_TYPE,
+        candidatePorts: number[] = [7895, 7890, 7897, 10809, 10808, 2080, 1080]
     ): Promise<number | null> {
         // 1. Try preferred port first
         if (await TunnelManager.checkPortAvailable('127.0.0.1', preferredPort, 800)) {
-            const l7 = await TunnelManager.checkProxyL7('127.0.0.1', preferredPort, 'http', 1000);
+            const l7 = await TunnelManager.checkProxyL7('127.0.0.1', preferredPort, proxyType, 1000);
             if (l7.ok) {
                 return preferredPort;
             }
@@ -216,7 +221,7 @@ export class TunnelManager {
             }
             const isAvail = await TunnelManager.checkPortAvailable('127.0.0.1', port, 500);
             if (isAvail) {
-                const l7 = await TunnelManager.checkProxyL7('127.0.0.1', port, 'http', 800);
+                const l7 = await TunnelManager.checkProxyL7('127.0.0.1', port, proxyType, 800);
                 if (l7.ok) {
                     return port;
                 }
@@ -233,6 +238,7 @@ export class TunnelManager {
         let enabled = true;
         let localPort = DEFAULT_PROXY_PORT;
         let remotePort = DEFAULT_PROXY_PORT;
+        let proxyType = DEFAULT_PROXY_TYPE;
 
         try {
             const vscode = require('vscode');
@@ -240,6 +246,7 @@ export class TunnelManager {
             enabled = config.get(CFG_ENABLE_LOCAL_FORWARDING, true);
             localPort = config.get(CFG_LOCAL_PROXY_PORT, DEFAULT_PROXY_PORT);
             remotePort = config.get(CFG_REMOTE_PROXY_PORT, DEFAULT_PROXY_PORT);
+            proxyType = config.get(CFG_PROXY_TYPE, DEFAULT_PROXY_TYPE);
         } catch {
             // Standalone test context
         }
@@ -247,7 +254,7 @@ export class TunnelManager {
         let effectiveLocalPort = localPort;
         if (enabled) {
             // Autonomous local proxy detection: if configured local port is down, auto-discover active ports
-            const discovered = await TunnelManager.discoverLocalProxyPort(localPort);
+            const discovered = await TunnelManager.discoverLocalProxyPort(localPort, proxyType);
             if (discovered && discovered !== localPort) {
                 logger.log(
                     `Autonomous Local Proxy Discovery: detected active proxy on 127.0.0.1:${discovered} (configured: ${localPort}). Auto-adapting SSH tunnel target.`,
@@ -311,8 +318,13 @@ export class TunnelManager {
             return null;
         }
 
+        if (tokens.includes('-W') || tokens.some((t) => t.startsWith('-W') && t.length > 2)) {
+            return null;
+        }
+
         const isKeeper =
             cmdLine.includes('AG_WORMHOLE_KEEPER') ||
+            cmdLine.includes('config.wormhole.keeper') ||
             (cmdLine.includes('ClearAllForwardings=yes') && tokens.includes('-N'));
 
         const argFlags = new Set([
@@ -354,15 +366,73 @@ export class TunnelManager {
     }
 
     /**
+     * Parse the `-R <remotePort>:127.0.0.1:<localPort>` reverse forwarding specification
+     * from a background keeper SSH command line.
+     */
+    public static parseKeeperForwardSpec(cmdLine: string): { remotePort: number; localPort: number } | null {
+        if (!cmdLine || !cmdLine.trim()) {
+            return null;
+        }
+        const tokens: string[] = [];
+        const regex = /"([^"]*)"|'([^']*)'|(\S+)/g;
+        let match: RegExpExecArray | null;
+        while ((match = regex.exec(cmdLine)) !== null) {
+            tokens.push(match[1] ?? match[2] ?? match[3]);
+        }
+
+        for (let i = 1; i < tokens.length; i++) {
+            const token = tokens[i];
+            let spec: string | undefined;
+            if (token === '-R') {
+                spec = tokens[i + 1];
+                i++;
+            } else if (token.startsWith('-R') && token.length > 2) {
+                spec = token.slice(2);
+            }
+            if (!spec) {
+                continue;
+            }
+            const specMatch = /^(?:(?:127\.0\.0\.1|localhost|\*|\[::1\]):)?(\d+):(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/i.exec(spec);
+            if (!specMatch) {
+                continue;
+            }
+            const remotePort = parseInt(specMatch[1], 10);
+            const localPort = parseInt(specMatch[2], 10);
+            if (remotePort >= 1 && remotePort <= 65535 && localPort >= 1 && localPort <= 65535) {
+                return { remotePort, localPort };
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Verify whether a keeper's `-R` port specification matches the expected local proxy port
+     * and dedicated keeper remote port (`expectedRemotePort + KEEPER_PORT_OFFSET`).
+     */
+    public static isKeeperSpecMatching(
+        spec: { remotePort: number; localPort: number } | undefined,
+        expectedLocalPort: number,
+        expectedRemotePort: number
+    ): boolean {
+        return Boolean(
+            spec &&
+            spec.remotePort === expectedRemotePort + KEEPER_PORT_OFFSET &&
+            spec.localPort === expectedLocalPort
+        );
+    }
+
+    /**
      * Discover active interactive SSH sessions and background keeper processes on the local machine
      */
     public static async discoverActiveSshSessions(): Promise<{
         interactiveHosts: string[];
         keeperPidsByHost: Map<string, number[]>;
+        keeperSpecsByPid: Map<number, { remotePort: number; localPort: number }>;
         scanSucceeded: boolean;
     }> {
         const interactiveHosts = new Set<string>();
         const keeperPidsByHost = new Map<string, number[]>();
+        const keeperSpecsByPid = new Map<number, { remotePort: number; localPort: number }>();
         let scanSucceeded = false;
 
         try {
@@ -398,6 +468,10 @@ export class TunnelManager {
                     const list = keeperPidsByHost.get(parsed.host) || [];
                     list.push(pid);
                     keeperPidsByHost.set(parsed.host, list);
+                    const spec = TunnelManager.parseKeeperForwardSpec(cmdLine);
+                    if (spec) {
+                        keeperSpecsByPid.set(pid, spec);
+                    }
                 } else {
                     interactiveHosts.add(parsed.host);
                 }
@@ -409,6 +483,7 @@ export class TunnelManager {
         return {
             interactiveHosts: Array.from(interactiveHosts),
             keeperPidsByHost,
+            keeperSpecsByPid,
             scanSucceeded
         };
     }
@@ -423,6 +498,60 @@ export class TunnelManager {
         } catch {
             return false;
         }
+    }
+
+    /**
+     * Parse `ssh -G <alias>` output into a canonical `user@hostname:port` key
+     * so multiple SSH aliases pointing to the same physical host share one keeper.
+     */
+    public static parseSshConfigGOutput(stdout: string, fallbackAlias: string): string {
+        let hostname = '';
+        let port = '22';
+        let user = '';
+        for (const rawLine of stdout.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) {
+                continue;
+            }
+            const spaceIdx = line.search(/\s+/);
+            if (spaceIdx === -1) {
+                continue;
+            }
+            const key = line.slice(0, spaceIdx).toLowerCase();
+            const val = line.slice(spaceIdx).trim();
+            if (key === 'hostname' && val) {
+                hostname = val.toLowerCase();
+            } else if (key === 'port' && val) {
+                port = val;
+            } else if (key === 'user' && val) {
+                user = val.toLowerCase();
+            }
+        }
+        if (!hostname) {
+            return fallbackAlias.toLowerCase();
+        }
+        return user ? `${user}@${hostname}:${port}` : `${hostname}:${port}`;
+    }
+
+    /**
+     * Resolve an SSH alias or destination to its canonical physical target via `ssh -G`.
+     */
+    public static async resolveCanonicalSshTarget(alias: string): Promise<string> {
+        const now = Date.now();
+        const cached = TunnelManager.canonicalTargetCache.get(alias);
+        if (cached && cached.expiresAt > now) {
+            return cached.target;
+        }
+        const sshExe = process.platform === 'win32' ? 'ssh.exe' : 'ssh';
+        let target = alias.toLowerCase();
+        try {
+            const { stdout } = await execFileAsync(sshExe, ['-G', alias], { timeout: 2500, windowsHide: true });
+            target = TunnelManager.parseSshConfigGOutput(stdout, alias);
+        } catch {
+            // Fall back to alias string if `ssh -G` fails or times out
+        }
+        TunnelManager.canonicalTargetCache.set(alias, { target, expiresAt: now + 30000 });
+        return target;
     }
 
     /**
@@ -530,6 +659,61 @@ export class TunnelManager {
     }
 
     /**
+     * Atomically synchronize `config.wormhole.keeper` from the main SSH config,
+     * skipping unnecessary rewrites when content is unchanged to avoid multi-IDE file contention.
+     */
+    public static writeKeeperSshConfig(mainConfigPath: string, sshDir: string): string | null {
+        const fs = require('fs');
+        const path = require('path');
+        const keeperCfgPath = path.join(sshDir, 'config.wormhole.keeper');
+        try {
+            if (!fs.existsSync(mainConfigPath)) {
+                return null;
+            }
+            const rawMain = fs.readFileSync(mainConfigPath, 'utf-8') as string;
+            const keeperCfgContent = TunnelManager.sanitizeKeeperSshConfig(rawMain);
+            try {
+                if (fs.existsSync(keeperCfgPath) && fs.readFileSync(keeperCfgPath, 'utf-8') === keeperCfgContent) {
+                    return keeperCfgPath;
+                }
+            } catch {
+                // Continue with atomic write
+            }
+            const keeperCfgTmpPath = `${keeperCfgPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+            fs.writeFileSync(keeperCfgTmpPath, keeperCfgContent, 'utf-8');
+            let renamed = false;
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                    fs.renameSync(keeperCfgTmpPath, keeperCfgPath);
+                    renamed = true;
+                    break;
+                } catch (err: unknown) {
+                    const code = (err as { code?: string }).code;
+                    if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 2) {
+                        const waitUntil = Date.now() + 20 * (attempt + 1);
+                        while (Date.now() < waitUntil) {
+                            // Brief synchronous backoff for concurrent Windows rename contention
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (!renamed) {
+                try {
+                    fs.unlinkSync(keeperCfgTmpPath);
+                } catch {
+                    // Ignore cleanup error
+                }
+                return fs.existsSync(keeperCfgPath) ? keeperCfgPath : null;
+            }
+            return keeperCfgPath;
+        } catch {
+            return fs.existsSync(keeperCfgPath) ? keeperCfgPath : null;
+        }
+    }
+
+    /**
      * Maintain detached background SSH reverse tunnel keepers for active remote hosts.
      * Prevents tunnel starvation when multiple Remote-SSH windows are open and the primary window closes
      * or switches to a local workspace.
@@ -569,15 +753,22 @@ export class TunnelManager {
             localPort,
             remotePort
         );
-        const minIntervalMs = hadDeadTrackedPid ? 5000 : (hasLiveTrackedKeepers ? 60000 : 20000);
-        if (!force && !specChanged && enabled && now - TunnelManager.lastKeeperSyncMs < minIntervalMs) {
+        const expectedKeeperPort = remotePort + KEEPER_PORT_OFFSET;
+        const minIntervalMs =
+            hadDeadTrackedPid || !TunnelManager.activeKeeperForwardSpec
+                ? 0
+                : hasLiveTrackedKeepers
+                    ? 30000
+                    : 10000;
+        if (!force && !specChanged && !hadDeadTrackedPid && enabled && now - TunnelManager.lastKeeperSyncMs < minIntervalMs) {
             return;
         }
         TunnelManager.isSyncingKeepers = true;
         TunnelManager.lastKeeperSyncMs = now;
 
         try {
-            const { interactiveHosts, keeperPidsByHost, scanSucceeded } = await TunnelManager.discoverActiveSshSessions();
+            const { interactiveHosts, keeperPidsByHost, keeperSpecsByPid, scanSucceeded } =
+                await TunnelManager.discoverActiveSshSessions();
 
             if (!enabled) {
                 await TunnelManager.stopAllKeepers();
@@ -609,9 +800,32 @@ export class TunnelManager {
                 TunnelManager.isShuttingDownKeepers = false;
             }
 
-            // Terminate keeper processes for hosts that no longer have any active interactive Remote-SSH session
+            // Resolve canonical physical targets (user@hostname:port) so multiple SSH aliases
+            // pointing to the same physical machine share a single background keeper.
+            const allHosts = new Set<string>([...interactiveHosts, ...keeperPidsByHost.keys()]);
+            const canonicalByHost = new Map<string, string>();
+            await Promise.all(
+                Array.from(allHosts).map(async (h) => {
+                    canonicalByHost.set(h, await TunnelManager.resolveCanonicalSshTarget(h));
+                })
+            );
+
+            const activeCanonicalTargets = new Set<string>();
+            const primaryAliasByCanonical = new Map<string, string>();
+            for (const host of interactiveHosts) {
+                const canonical = canonicalByHost.get(host) || host.toLowerCase();
+                activeCanonicalTargets.add(canonical);
+                if (!primaryAliasByCanonical.has(canonical)) {
+                    primaryAliasByCanonical.set(canonical, host);
+                }
+            }
+
+            // Terminate keeper processes for physical hosts that no longer have any active interactive Remote-SSH session,
+            // and deduplicate redundant keepers targeting the same physical host (even across different SSH aliases).
+            const keptCanonicalKeeper = new Set<string>();
             for (const [host, pids] of keeperPidsByHost.entries()) {
-                if (!interactiveHosts.includes(host)) {
+                const canonical = canonicalByHost.get(host) || host.toLowerCase();
+                if (!activeCanonicalTargets.has(canonical)) {
                     const tracked = TunnelManager.activeKeeperChildren.get(host);
                     if (tracked) {
                         try {
@@ -630,11 +844,55 @@ export class TunnelManager {
                         await TunnelManager.terminateKeeperProcess(pid);
                         logger.log(`Terminated idle background tunnel keeper (PID ${pid}) for disconnected host '${host}'`, true);
                     }
-                } else if (pids.length > 1) {
-                    // Deduplicate redundant keeper processes for the same host to prevent memory/zombie accumulation
-                    for (const extraPid of pids.slice(1)) {
-                        await TunnelManager.terminateKeeperProcess(extraPid);
-                        logger.log(`Terminated duplicate background tunnel keeper (PID ${extraPid}) for host '${host}'`, true);
+                } else {
+                    const matchingPids: number[] = [];
+                    const mismatchedPids: number[] = [];
+                    for (const pid of pids) {
+                        if (TunnelManager.isKeeperSpecMatching(keeperSpecsByPid.get(pid), localPort, remotePort)) {
+                            matchingPids.push(pid);
+                        } else {
+                            mismatchedPids.push(pid);
+                        }
+                    }
+
+                    for (const badPid of mismatchedPids) {
+                        const trackedChild = TunnelManager.activeKeeperChildren.get(host);
+                        if (trackedChild && trackedChild.pid === badPid) {
+                            try {
+                                trackedChild.kill();
+                            } catch {
+                                // Ignore
+                            }
+                            TunnelManager.activeKeeperChildren.delete(host);
+                        }
+                        if (TunnelManager.activeKeeperPids.get(host) === badPid) {
+                            TunnelManager.activeKeeperPids.delete(host);
+                        }
+                        await TunnelManager.terminateKeeperProcess(badPid);
+                        logger.log(
+                            `Terminated mismatched background tunnel keeper (PID ${badPid}) for host '${host}' (expected ${expectedKeeperPort}->${localPort})`,
+                            true
+                        );
+                    }
+
+                    if (!keptCanonicalKeeper.has(canonical) && matchingPids.length > 0) {
+                        const keepPid = matchingPids[0];
+                        keptCanonicalKeeper.add(canonical);
+                        // Prefer keeping the alias that already owns a live matching keeper
+                        primaryAliasByCanonical.set(canonical, host);
+                        const trackedChild = TunnelManager.activeKeeperChildren.get(host);
+                        if (!trackedChild || trackedChild.exitCode !== null || trackedChild.killed) {
+                            TunnelManager.activeKeeperPids.set(host, keepPid);
+                        }
+                        for (const extraPid of matchingPids.slice(1)) {
+                            await TunnelManager.terminateKeeperProcess(extraPid);
+                            logger.log(`Terminated duplicate background tunnel keeper (PID ${extraPid}) for host '${host}' (canonical: ${canonical})`, true);
+                        }
+                    } else {
+                        for (const extraPid of matchingPids) {
+                            await TunnelManager.terminateKeeperProcess(extraPid);
+                            logger.log(`Terminated duplicate background tunnel keeper (PID ${extraPid}) for host '${host}' (canonical: ${canonical})`, true);
+                        }
                     }
                 }
             }
@@ -650,12 +908,13 @@ export class TunnelManager {
 
             TunnelManager.activeKeeperForwardSpec = nextSpec;
 
-            for (const host of interactiveHosts) {
-                const existingKeepers = keeperPidsByHost.get(host) || [];
+            for (const [canonical, host] of primaryAliasByCanonical.entries()) {
+                if (keptCanonicalKeeper.has(canonical)) {
+                    continue;
+                }
                 const trackedChild = TunnelManager.activeKeeperChildren.get(host);
                 const trackedPid = TunnelManager.activeKeeperPids.get(host);
                 if (
-                    existingKeepers.length > 0 ||
                     (trackedChild && trackedChild.exitCode === null && !trackedChild.killed) ||
                     (trackedPid && TunnelManager.isPidAlive(trackedPid))
                 ) {
@@ -668,26 +927,8 @@ export class TunnelManager {
                 try {
                     const mainConfig = SSHConfigManager.getMainConfigPath();
                     const sshDir = SSHConfigManager.getSSHDir();
-                    let configParam: string[] = [];
-                    try {
-                        const fs = require('fs');
-                        const path = require('path');
-                        if (fs.existsSync(mainConfig)) {
-                            // Build a dedicated keeper SSH config without 'Include config.wormhole'
-                            // or any user-hardcoded RemoteForward/ExitOnForwardFailure directives,
-                            // so the background keeper ONLY binds remotePort+3 (with ExitOnForwardFailure=yes)
-                            // and never collides with primary/fallback ports (remotePort..remotePort+2).
-                            const rawMain = fs.readFileSync(mainConfig, 'utf-8') as string;
-                            const keeperCfgContent = TunnelManager.sanitizeKeeperSshConfig(rawMain);
-                            const keeperCfgPath = path.join(sshDir, 'config.wormhole.keeper');
-                            const keeperCfgTmpPath = `${keeperCfgPath}.${process.pid}.tmp`;
-                            fs.writeFileSync(keeperCfgTmpPath, keeperCfgContent, 'utf-8');
-                            fs.renameSync(keeperCfgTmpPath, keeperCfgPath);
-                            configParam = ['-F', keeperCfgPath];
-                        }
-                    } catch {
-                        // ignore fs check error
-                    }
+                    const keeperCfgPath = TunnelManager.writeKeeperSshConfig(mainConfig, sshDir);
+                    const configParam: string[] = keeperCfgPath ? ['-F', keeperCfgPath] : [];
 
                     const args = [
                         ...configParam,
@@ -705,7 +946,7 @@ export class TunnelManager {
                         '-o', 'ConnectionAttempts=2',
                         '-o', 'StreamLocalBindUnlink=yes',
                         '-o', 'SendEnv=AG_WORMHOLE_KEEPER',
-                        '-R', `${remotePort + 3}:127.0.0.1:${localPort}`,
+                        '-R', `${expectedKeeperPort}:127.0.0.1:${localPort}`,
                         host
                     ];
 
@@ -718,7 +959,7 @@ export class TunnelManager {
                             TunnelManager.activeKeeperPids.set(host, detachedPid);
                             TunnelManager.keeperRetryCounts.set(host, 0);
                             logger.log(
-                                `Spawned detached HA tunnel keeper (PID ${detachedPid}) for remote host '${host}' (port ${remotePort + 3} -> 127.0.0.1:${localPort})`,
+                                `Spawned detached HA tunnel keeper (PID ${detachedPid}) for remote host '${host}' (port ${expectedKeeperPort} -> 127.0.0.1:${localPort})`,
                                 true
                             );
                             continue;
@@ -752,7 +993,7 @@ export class TunnelManager {
                     child.unref();
 
                     logger.log(
-                        `Spawned autonomous HA tunnel keeper for remote host '${host}' (port ${remotePort + 3} -> 127.0.0.1:${localPort})`,
+                        `Spawned autonomous HA tunnel keeper for remote host '${host}' (port ${expectedKeeperPort} -> 127.0.0.1:${localPort})`,
                         true
                     );
                 } catch (err) {
@@ -827,7 +1068,8 @@ export class TunnelManager {
             TunnelManager.keeperRetryTimers.delete(host);
         }
         try {
-            const { interactiveHosts, scanSucceeded } = await TunnelManager.discoverActiveSshSessions();
+            const { interactiveHosts, keeperPidsByHost, keeperSpecsByPid, scanSucceeded } =
+                await TunnelManager.discoverActiveSshSessions();
             if (!scanSucceeded) {
                 const hasTracked =
                     TunnelManager.activeKeeperChildren.size > 0 ||
@@ -839,6 +1081,39 @@ export class TunnelManager {
             }
             if (interactiveHosts.length > 0) {
                 logger.log(`Preserving background tunnel keeper(s) for ${interactiveHosts.length} active SSH session(s).`, true);
+                try {
+                    const sshStatus = await SSHConfigManager.getStatus();
+                    if (sshStatus.enabled && sshStatus.localPort && sshStatus.port) {
+                        const allHosts = new Set<string>([...interactiveHosts, ...keeperPidsByHost.keys()]);
+                        const canonicalByHost = new Map<string, string>();
+                        await Promise.all(
+                            Array.from(allHosts).map(async (h) => {
+                                canonicalByHost.set(h, await TunnelManager.resolveCanonicalSshTarget(h));
+                            })
+                        );
+                        const activeCanonicals = new Set<string>(
+                            interactiveHosts.map((h) => canonicalByHost.get(h) || h.toLowerCase())
+                        );
+                        const coveredCanonicals = new Set<string>();
+                        let hasMismatchedKeeper = false;
+                        for (const [h, pids] of keeperPidsByHost.entries()) {
+                            const canonical = canonicalByHost.get(h) || h.toLowerCase();
+                            for (const pid of pids) {
+                                if (TunnelManager.isKeeperSpecMatching(keeperSpecsByPid.get(pid), sshStatus.localPort, sshStatus.port)) {
+                                    coveredCanonicals.add(canonical);
+                                } else {
+                                    hasMismatchedKeeper = true;
+                                }
+                            }
+                        }
+                        const missingKeeper = Array.from(activeCanonicals).some((c) => !coveredCanonicals.has(c));
+                        if (missingKeeper || hasMismatchedKeeper) {
+                            await TunnelManager.ensureBackgroundTunnelKeepers(sshStatus.localPort, sshStatus.port, true, true);
+                        }
+                    }
+                } catch {
+                    // Ignore keeper reconciliation errors during deactivation
+                }
                 return;
             }
         } catch {
@@ -884,6 +1159,7 @@ export class TunnelManager {
             }
             TunnelManager.isShuttingDownKeepers = false;
             TunnelManager.lastKeeperSyncMs = 0;
+            TunnelManager.canonicalTargetCache.clear();
             logger.log('Purged local temporary SSH artifacts and recycled background keepers.', true);
         } catch (err) {
             logger.log(`Notice during local cache purge: ${err}`, true);

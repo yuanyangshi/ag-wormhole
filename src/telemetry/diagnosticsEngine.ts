@@ -92,6 +92,16 @@ export class DiagnosticsEngine {
             const content = await fs.readFile(mainPath, 'utf-8');
 
             if (/Include\s+.*config\.wormhole/i.test(content)) {
+                // Check if Include directive is placed after a Host/Match block (scoping bug in OpenSSH)
+                const includeIdx = content.search(/Include\s+.*config\.wormhole/i);
+                const firstBlockIdx = content.search(/^\s*(Host|Match)\s+/im);
+                if (firstBlockIdx !== -1 && includeIdx > firstBlockIdx) {
+                    check.status = 'warning';
+                    check.message = 'Include config.wormhole appears after a Host/Match block in ~/.ssh/config and may only apply to that block.';
+                    check.suggestion = 'Move "Include config.wormhole" to the top of ~/.ssh/config or run "Enable Port Forwarding" to fix placement.';
+                    return check;
+                }
+
                 // Check for duplicate RemoteForward in main config that could collide
                 const duplicateForwards = content.match(/^\s*RemoteForward\s+\d+\s+/gim);
                 if (duplicateForwards && duplicateForwards.length > 0) {
@@ -99,6 +109,25 @@ export class DiagnosticsEngine {
                     check.message = `Redundant RemoteForward directive detected in main SSH config (${duplicateForwards.length} occurrence(s)).`;
                     check.suggestion = 'Remove redundant RemoteForward entries from individual Host blocks in ~/.ssh/config so config.wormhole manages them cleanly without port collisions.';
                     return check;
+                }
+
+                // Verify effective SSH directives via `ssh -G` for active interactive hosts if any
+                try {
+                    const { interactiveHosts } = await TunnelManager.discoverActiveSshSessions();
+                    const sshExe = process.platform === 'win32' ? 'ssh.exe' : 'ssh';
+                    for (const host of interactiveHosts.slice(0, 3)) {
+                        const { stdout } = await execFileAsync(sshExe, ['-G', host], { timeout: 2500, windowsHide: true });
+                        const hasExpectedForward = new RegExp(`^remoteforward\\s+${remotePort}\\b`, 'im').test(stdout);
+                        const hasStreamUnlink = /^streamlocalbindunlink\s+yes\b/im.test(stdout);
+                        if (!hasExpectedForward || !hasStreamUnlink) {
+                            check.status = 'warning';
+                            check.message = `Effective ssh -G output for '${host}' is missing expected RemoteForward ${remotePort} or StreamLocalBindUnlink yes.`;
+                            check.suggestion = 'Run "Enable Port Forwarding", verify ~/.ssh/config ordering, and reconnect your Remote-SSH session.';
+                            return check;
+                        }
+                    }
+                } catch {
+                    // Best-effort live ssh -G check
                 }
 
                 const wormholePath = SSHConfigManager.getWormholeConfigPath();
@@ -320,7 +349,31 @@ export class DiagnosticsEngine {
         return check;
     }
 
-    public static async checkLanguageServerWrapper(): Promise<DiagnosticCheck> {
+    private static detectConflictingProxyEnv(expectedPort: number, expectedProxyType: string): string | null {
+        const expectedScheme = expectedProxyType.toLowerCase() === 'socks5' ? 'socks5h' : 'http';
+        const envKeys = ['http_proxy', 'https_proxy', 'all_proxy', 'ALL_PROXY'] as const;
+        const conflicts: string[] = [];
+
+        for (const key of envKeys) {
+            const val = process.env[key];
+            if (!val) {
+                continue;
+            }
+            const portMatch = val.match(/:(\d+)(?:\/|$)/);
+            const port = portMatch ? parseInt(portMatch[1], 10) : undefined;
+            const schemeMatch = val.match(/^([a-z0-9]+):\/\//i);
+            const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : '';
+
+            if (port !== undefined && port !== expectedPort) {
+                conflicts.push(`${key}=${val} (expected port ${expectedPort})`);
+            } else if (expectedScheme === 'socks5h' && scheme && !scheme.startsWith('socks5')) {
+                conflicts.push(`${key}=${val} (expected socks5h://)`);
+            }
+        }
+        return conflicts.length > 0 ? conflicts.join('; ') : null;
+    }
+
+    public static async checkLanguageServerWrapper(expectedPort?: number, expectedProxyType?: string): Promise<DiagnosticCheck> {
         const check: DiagnosticCheck = {
             id: 'ls-wrapper',
             name: 'Language Server Redirection Wrapper',
@@ -349,6 +402,33 @@ export class DiagnosticsEngine {
                 const agyBinPath = path.join(homeDir, '.gemini', 'bin', 'agy');
                 try {
                     await fs.access(agyBinPath, fs.constants.X_OK);
+                    const lsProc = await Provisioner.getLanguageServerProcess(true);
+                    if (lsProc && lsProc.runtimeType === 'agy') {
+                        if (!lsProc.isUsingProxy) {
+                            check.status = 'warning';
+                            check.message = `Antigravity AGY runtime (PID ${lsProc.pid}) is running without proxy environment variables`;
+                            check.suggestion = 'Execute "Developer: Reload Window" so agy --hub inherits the active proxy tunnel.';
+                            return check;
+                        }
+                        if (expectedPort !== undefined && lsProc.proxyPort !== undefined && lsProc.proxyPort !== expectedPort) {
+                            check.status = 'warning';
+                            check.message = `Antigravity AGY runtime (PID ${lsProc.pid}) is bound to port ${lsProc.proxyPort}, while active tunnel is on port ${expectedPort}`;
+                            check.suggestion = 'Execute "Developer: Reload Window" to rebind agy --hub to the active tunnel port.';
+                            return check;
+                        }
+                        if (expectedPort !== undefined && expectedProxyType) {
+                            const envConflict = DiagnosticsEngine.detectConflictingProxyEnv(expectedPort, expectedProxyType);
+                            if (envConflict) {
+                                check.status = 'warning';
+                                check.message = `Conflicting proxy environment variables detected: ${envConflict}`;
+                                check.suggestion = 'Clear stale proxy variables or reload the window to synchronize proxyType and port.';
+                                return check;
+                            }
+                        }
+                        check.status = 'success';
+                        check.message = `Antigravity AGY runtime (PID ${lsProc.pid}) verified at ${agyBinPath} (proxy port ${lsProc.proxyPort ?? expectedPort ?? 'active'})`;
+                        return check;
+                    }
                     check.status = 'success';
                     check.message = `Antigravity AGY runtime verified at ${agyBinPath} (proxy environment synchronized)`;
                     return check;
@@ -514,9 +594,14 @@ export class DiagnosticsEngine {
             const r1 = await DiagnosticsEngine.checkSSHConfig(remotePort);
             updateCheck(1, r1);
         } else {
+            const wdMetrics = TunnelWatchdog.getInstance().getMetrics();
+            const effectivePort = (!wdMetrics.isRelaying && wdMetrics.activeTunnelPort)
+                ? wdMetrics.activeTunnelPort
+                : remotePort;
+
             checks[0].status = 'running';
             onProgress?.([...checks]);
-            const r0 = await DiagnosticsEngine.checkRemotePortForward(remoteHost, remotePort, proxyType);
+            const r0 = await DiagnosticsEngine.checkRemotePortForward(remoteHost, effectivePort, proxyType);
             updateCheck(0, r0);
 
             checks[1].status = 'running';
@@ -531,14 +616,10 @@ export class DiagnosticsEngine {
 
             checks[3].status = 'running';
             onProgress?.([...checks]);
-            const r3 = await DiagnosticsEngine.checkLanguageServerWrapper();
+            const r3 = await DiagnosticsEngine.checkLanguageServerWrapper(effectivePort, proxyType);
             updateCheck(3, r3);
 
             if (r0.status === 'success') {
-                const wdMetrics = TunnelWatchdog.getInstance().getMetrics();
-                const effectivePort = (!wdMetrics.isRelaying && wdMetrics.activeTunnelPort)
-                    ? wdMetrics.activeTunnelPort
-                    : remotePort;
                 checks[4].status = 'running';
                 onProgress?.([...checks]);
                 const r4 = await DiagnosticsEngine.checkExternalConnectivity(remoteHost, effectivePort, proxyType);

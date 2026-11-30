@@ -19,8 +19,8 @@ set -e
 
 PROXY_HOST="${PROXY_HOST:-127.0.0.1}"
 [ "$PROXY_HOST" = "__PROXY_HOST__" ] && PROXY_HOST="127.0.0.1"
-PROXY_PORT="${PROXY_PORT:-7890}"
-[ "$PROXY_PORT" = "__PROXY_PORT__" ] && PROXY_PORT="7890"
+PROXY_PORT="${PROXY_PORT:-7895}"
+[ "$PROXY_PORT" = "__PROXY_PORT__" ] && PROXY_PORT="7895"
 PROXY_TYPE="${PROXY_TYPE:-http}"
 [ "$PROXY_TYPE" = "__PROXY_TYPE__" ] && PROXY_TYPE="http"
 EXTENSION_PATH="${EXTENSION_PATH:-}"
@@ -103,21 +103,42 @@ POSSIBLE_SERVER_DIRS=(
     "$HOME/.vscode-server"
 )
 
-SERVER_DIR=""
+SERVER_DIRS=()
+if [ -n "$EXTENSION_PATH" ]; then
+    for dir in "${POSSIBLE_SERVER_DIRS[@]}"; do
+        case "$EXTENSION_PATH" in
+            "$dir"/*)
+                if [ -d "$dir/bin" ] || [ -d "$dir/cli/servers" ] || [ -d "$dir/extensions" ]; then
+                    SERVER_DIRS+=("$dir")
+                fi
+                ;;
+        esac
+    done
+fi
+
 for dir in "${POSSIBLE_SERVER_DIRS[@]}"; do
     if [ -d "$dir/bin" ] || [ -d "$dir/cli/servers" ] || [ -d "$dir/extensions" ]; then
-        SERVER_DIR="$dir"
-        break
+        already_added=0
+        for existing in "${SERVER_DIRS[@]}"; do
+            if [ "$existing" = "$dir" ]; then
+                already_added=1
+                break
+            fi
+        done
+        if [ "$already_added" -eq 0 ]; then
+            SERVER_DIRS+=("$dir")
+        fi
     fi
 done
 
-if [ -z "$SERVER_DIR" ]; then
+if [ ${#SERVER_DIRS[@]} -eq 0 ]; then
     error_log "No Antigravity server workspace discovered."
     error_log "Scanned candidates: ${POSSIBLE_SERVER_DIRS[*]}"
     exit 1
 fi
 
-info_log "Discovered Workspace: $SERVER_DIR"
+SERVER_DIR="${SERVER_DIRS[0]}"
+info_log "Discovered Workspace(s): ${SERVER_DIRS[*]}"
 
 # ============================================================================
 # Helper Functions
@@ -128,8 +149,8 @@ purge_stale_cache() {
     rm -rf /tmp/ag_wormhole_* /tmp/*wormhole*.sh /tmp/wormhole_* 2>/dev/null || true
     for d in "${POSSIBLE_SERVER_DIRS[@]}"; do
         if [ -d "$d" ]; then
-            find "$d" -maxdepth 3 -name "*.tmp.*" -type f -delete 2>/dev/null || true
-            find "$d" -maxdepth 2 -name ".wormhole-state.json.tmp.*" -type f -delete 2>/dev/null || true
+            find "$d" -maxdepth 3 -name "*.tmp.*" -type f -mmin +2 -delete 2>/dev/null || true
+            find "$d" -maxdepth 2 -name ".wormhole-state.json.tmp.*" -type f -mmin +2 -delete 2>/dev/null || true
         fi
     done
     info_log "Stale caches purged successfully."
@@ -140,16 +161,20 @@ export_proxy_env_helper() {
     mkdir -p "$env_dir"
     local env_file="$env_dir/proxy.env"
     local env_tmp="${env_file}.tmp.$$"
+    local proxy_scheme="http"
+    if [ "$PROXY_TYPE" = "socks5" ]; then
+        proxy_scheme="socks5h"
+    fi
     cat > "$env_tmp" << EOF
 # AG-Wormhole Environment Variables
 # Source this file in tmux, screen, nohup, or external terminal sessions:
 #   source ~/.ag-wormhole/proxy.env
-export http_proxy="http://${PROXY_ADDR}"
-export https_proxy="http://${PROXY_ADDR}"
-export HTTP_PROXY="http://${PROXY_ADDR}"
-export HTTPS_PROXY="http://${PROXY_ADDR}"
-export all_proxy="${PROXY_TYPE}://${PROXY_ADDR}"
-export ALL_PROXY="${PROXY_TYPE}://${PROXY_ADDR}"
+export http_proxy="${proxy_scheme}://${PROXY_ADDR}"
+export https_proxy="${proxy_scheme}://${PROXY_ADDR}"
+export HTTP_PROXY="${proxy_scheme}://${PROXY_ADDR}"
+export HTTPS_PROXY="${proxy_scheme}://${PROXY_ADDR}"
+export all_proxy="${proxy_scheme}://${PROXY_ADDR}"
+export ALL_PROXY="${proxy_scheme}://${PROXY_ADDR}"
 export no_proxy="localhost,127.0.0.1,::1"
 export NO_PROXY="localhost,127.0.0.1,::1"
 EOF
@@ -212,15 +237,25 @@ check_needs_update() {
 # ============================================================================
 purge_stale_cache
 info_log "Scanning for language server binaries..."
-TARGETS=$(find "$SERVER_DIR" -maxdepth 6 -path "*/extensions/antigravity/bin/language_server_linux_*" -type f 2>/dev/null | grep -v ".bak$" || true)
+TARGETS=$(
+    for sdir in "${SERVER_DIRS[@]}"; do
+        find "$sdir" -maxdepth 6 -path "*/extensions/antigravity/bin/language_server_linux_*" -type f 2>/dev/null | grep -v ".bak$" || true
+    done | sort -u
+)
 
 if [ -z "$TARGETS" ]; then
-    AGY_EXT_DIRS=$(find "$SERVER_DIR" -maxdepth 6 \( -path "*/extensions/agy" -o -path "*/extensions/google.google-antigravity*" \) -type d 2>/dev/null || true)
+    AGY_EXT_DIRS=$(
+        for sdir in "${SERVER_DIRS[@]}"; do
+            find "$sdir" -maxdepth 6 \( -path "*/extensions/agy" -o -path "*/extensions/google.google-antigravity*" \) -type d 2>/dev/null || true
+        done
+    )
     if [ -n "$AGY_EXT_DIRS" ] || [ -f "$HOME/.gemini/bin/agy" ]; then
         info_log "Detected modern Antigravity AGY Runtime environment."
-        STATE_FILE="$SERVER_DIR/.wormhole-state.json"
-        STATE_TMP="${STATE_FILE}.tmp.$$"
-        cat > "$STATE_TMP" << STATE_EOF
+        SYNCED_STATE_COUNT=0
+        for sdir in "${SERVER_DIRS[@]}"; do
+            STATE_FILE="$sdir/.wormhole-state.json"
+            STATE_TMP="${STATE_FILE}.tmp.$$"
+            cat > "$STATE_TMP" << STATE_EOF
 {
   "version": "$EXTENSION_VERSION",
   "proxyAddr": "$PROXY_ADDR",
@@ -229,8 +264,10 @@ if [ -z "$TARGETS" ]; then
   "updatedAt": "$(date -Iseconds)"
 }
 STATE_EOF
-        mv -f "$STATE_TMP" "$STATE_FILE"
-        info_log "Synchronized AGY runtime proxy state: $STATE_FILE"
+            mv -f "$STATE_TMP" "$STATE_FILE"
+            info_log "Synchronized AGY runtime proxy state: $STATE_FILE"
+            SYNCED_STATE_COUNT=$((SYNCED_STATE_COUNT + 1))
+        done
         export_proxy_env_helper
         echo ""
         echo "================================================================="
@@ -240,7 +277,7 @@ STATE_EOF
         echo "  Runtime: Antigravity AGY ($HOME/.gemini/bin/agy)"
         echo "  Tunnel Endpoint: $PROXY_ADDR ($PROXY_TYPE)"
         echo "-----------------------------------------------------------------"
-        echo "  Configured: 1 AGY runtime environment synchronized"
+        echo "  Configured: $SYNCED_STATE_COUNT AGY runtime environment(s) synchronized"
         echo "================================================================="
         echo ""
         echo "Setup complete: proxy=$PROXY_ADDR"
@@ -372,12 +409,16 @@ chmod +x "$MGRAFTCP_PATH" 2>/dev/null || true
 export GODEBUG="${GODEBUG:+$GODEBUG,}netdns=cgo"
 
 # Ensure explicit proxy environment variables are present inside the child process
-export http_proxy="http://${PROXY_ADDR}"
-export https_proxy="http://${PROXY_ADDR}"
-export HTTP_PROXY="http://${PROXY_ADDR}"
-export HTTPS_PROXY="http://${PROXY_ADDR}"
-export all_proxy="${PROXY_TYPE}://${PROXY_ADDR}"
-export ALL_PROXY="${PROXY_TYPE}://${PROXY_ADDR}"
+PROXY_SCHEME="http"
+if [ "$PROXY_TYPE" = "socks5" ]; then
+    PROXY_SCHEME="socks5h"
+fi
+export http_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+export https_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+export HTTP_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
+export HTTPS_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
+export all_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+export ALL_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
 export no_proxy="${no_proxy:-localhost,127.0.0.1,::1}"
 export NO_PROXY="${NO_PROXY:-localhost,127.0.0.1,::1}"
 
@@ -470,12 +511,12 @@ PY_EOF
     if [ -n "$_RESOLVED_ADDR" ]; then
         if [ "$_RESOLVED_ADDR" != "$PROXY_ADDR" ]; then
             PROXY_ADDR="$_RESOLVED_ADDR"
-            export http_proxy="http://${PROXY_ADDR}"
-            export https_proxy="http://${PROXY_ADDR}"
-            export HTTP_PROXY="http://${PROXY_ADDR}"
-            export HTTPS_PROXY="http://${PROXY_ADDR}"
-            export all_proxy="${PROXY_TYPE}://${PROXY_ADDR}"
-            export ALL_PROXY="${PROXY_TYPE}://${PROXY_ADDR}"
+            export http_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export https_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export HTTP_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export HTTPS_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export all_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export ALL_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
         fi
         _PORT_READY=1
     fi
@@ -532,12 +573,12 @@ elif command -v timeout >/dev/null 2>&1; then
                 _probe_proxy_l7 "${WORMHOLE_HOST}" "${_CAND_PORT}" || _rc_c=$?
                 if [ "$_rc_c" -eq 0 ]; then
                     PROXY_ADDR="${WORMHOLE_HOST}:${_CAND_PORT}"
-                    export http_proxy="http://${PROXY_ADDR}"
-                    export https_proxy="http://${PROXY_ADDR}"
-                    export HTTP_PROXY="http://${PROXY_ADDR}"
-                    export HTTPS_PROXY="http://${PROXY_ADDR}"
-                    export all_proxy="${PROXY_TYPE}://${PROXY_ADDR}"
-                    export ALL_PROXY="${PROXY_TYPE}://${PROXY_ADDR}"
+                    export http_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+                    export https_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+                    export HTTP_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
+                    export HTTPS_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
+                    export all_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+                    export ALL_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
                     _PORT_READY=1
                     break 2
                 elif [ "$_rc_c" -eq 3 ] && [ -z "$_SSH_ALIVE_PORT" ]; then
@@ -550,12 +591,12 @@ elif command -v timeout >/dev/null 2>&1; then
     if [ "$_PORT_READY" = "0" ] && [ -n "$_SSH_ALIVE_PORT" ]; then
         if [ "$_SSH_ALIVE_PORT" != "${WORMHOLE_PORT}" ]; then
             PROXY_ADDR="${WORMHOLE_HOST}:${_SSH_ALIVE_PORT}"
-            export http_proxy="http://${PROXY_ADDR}"
-            export https_proxy="http://${PROXY_ADDR}"
-            export HTTP_PROXY="http://${PROXY_ADDR}"
-            export HTTPS_PROXY="http://${PROXY_ADDR}"
-            export all_proxy="${PROXY_TYPE}://${PROXY_ADDR}"
-            export ALL_PROXY="${PROXY_TYPE}://${PROXY_ADDR}"
+            export http_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export https_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export HTTP_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export HTTPS_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export all_proxy="${PROXY_SCHEME}://${PROXY_ADDR}"
+            export ALL_PROXY="${PROXY_SCHEME}://${PROXY_ADDR}"
         fi
         _PORT_READY=1
     fi

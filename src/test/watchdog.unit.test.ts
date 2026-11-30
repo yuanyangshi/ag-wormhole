@@ -16,16 +16,34 @@ suite('TunnelWatchdog Unit Tests', () => {
         const watchdog = TunnelWatchdog.getInstance();
         let receivedUpdate = false;
 
+        // Bind an ephemeral HTTP proxy server so the test never probes host default proxy ports (7890-7895)
+        const sockets: net.Socket[] = [];
+        const mockServer = net.createServer((sock) => {
+            sockets.push(sock);
+            sock.on('data', () => {
+                sock.write('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+            });
+        });
+        await new Promise<void>((res) => mockServer.listen(0, '127.0.0.1', () => res()));
+        const ephemeralPort = (mockServer.address() as net.AddressInfo).port;
+
         const disposable = watchdog.onStateChange((metrics) => {
             receivedUpdate = true;
             assert.ok(metrics.lastChecked instanceof Date);
         });
 
-        const metrics = await watchdog.probe();
-        assert.ok(metrics !== undefined);
-        assert.strictEqual(receivedUpdate, true);
-
-        disposable.dispose();
+        try {
+            const metrics = await watchdog.probe({ localPort: ephemeralPort, remotePort: ephemeralPort });
+            assert.ok(metrics !== undefined);
+            assert.strictEqual(receivedUpdate, true);
+        } finally {
+            disposable.dispose();
+            watchdog.resetState();
+            for (const s of sockets) {
+                s.destroy();
+            }
+            await new Promise<void>((res) => mockServer.close(() => res()));
+        }
     });
 
     test('watchdog correctly toggles session muting', () => {
@@ -67,12 +85,12 @@ suite('TunnelWatchdog Unit Tests', () => {
             setMockRemoteEnvironment(true);
             watchdog.resetState();
 
-            const m1 = await watchdog.probe();
+            const m1 = await watchdog.probe({ remotePort: listenPort });
             assert.strictEqual(m1.state, 'DEGRADED');
             assert.strictEqual(m1.failureKind, 'proxy-unstable');
             assert.strictEqual(relay.isRelaying(), true);
 
-            const m2 = await watchdog.probe();
+            const m2 = await watchdog.probe({ remotePort: listenPort });
             assert.strictEqual(m2.state, 'DEGRADED');
             assert.strictEqual(m2.failureKind, 'proxy-unstable');
             assert.strictEqual(m2.consecutiveFailures, 2);
@@ -115,7 +133,7 @@ suite('TunnelWatchdog Unit Tests', () => {
             setMockRemoteEnvironment(true);
             watchdog.resetState();
 
-            const m1 = await watchdog.probe();
+            const m1 = await watchdog.probe({ remotePort: listenPort });
             assert.strictEqual(m1.state, 'HEALTHY');
             assert.strictEqual(m1.activeTunnelPort, fallbackPort);
 
@@ -123,11 +141,19 @@ suite('TunnelWatchdog Unit Tests', () => {
             await relay.stopRelay();
             const hitsBeforeDirectProbe = probeHits;
 
-            const m2 = await watchdog.probe();
+            const m2 = await watchdog.probe({ remotePort: listenPort });
             assert.strictEqual(m2.state, 'HEALTHY');
             assert.strictEqual(m2.isRelaying, false);
             assert.strictEqual(m2.activeTunnelPort, fallbackPort);
             assert.ok(probeHits > hitsBeforeDirectProbe);
+
+            // Simulate primaryHealCooldownUntil active and verify ticks 3..6 never re-probe dead primary listenPort
+            (watchdog as unknown as { primaryHealCooldownUntil: number }).primaryHealCooldownUntil = Date.now() + 60000;
+            for (let i = 0; i < 6; i++) {
+                const tickMetrics = await watchdog.probe({ remotePort: listenPort });
+                assert.strictEqual(tickMetrics.state, 'HEALTHY');
+                assert.strictEqual(tickMetrics.activeTunnelPort, fallbackPort);
+            }
         } finally {
             watchdog.resetState();
             setMockRemoteEnvironment(undefined);
@@ -136,6 +162,191 @@ suite('TunnelWatchdog Unit Tests', () => {
                 s.destroy();
             }
             await new Promise<void>((res) => fallbackProxyServer.close(() => res()));
+        }
+    });
+
+    const findFreeContiguousPortBlock = async (blockSize: number): Promise<number> => {
+        for (let attempt = 0; attempt < 50; attempt++) {
+            const candidateBase = 45000 + Math.floor(Math.random() * 10000);
+            const servers: net.Server[] = [];
+            let allBound = true;
+            for (let offset = 0; offset < blockSize; offset++) {
+                const s = net.createServer();
+                const bound = await new Promise<boolean>((resolve) => {
+                    s.once('error', () => resolve(false));
+                    s.listen(candidateBase + offset, '127.0.0.1', () => resolve(true));
+                });
+                if (!bound) {
+                    allBound = false;
+                    break;
+                }
+                servers.push(s);
+            }
+            await Promise.all(servers.map((s) => new Promise<void>((res) => s.close(() => res()))));
+            if (allBound) {
+                return candidateBase;
+            }
+        }
+        throw new Error('Could not allocate free contiguous port block for test');
+    };
+
+    test('watchdog concurrently discovers healthy keeper fallback port without blocking on hung blackhole offsets', async function (this: Mocha.Context) {
+        this.timeout(10000);
+        const watchdog = TunnelWatchdog.getInstance();
+        const relay = IngressRelay.getInstance();
+        const basePort = await findFreeContiguousPortBlock(6);
+
+        const blackholeSockets: net.Socket[] = [];
+        const blackholeServer = net.createServer((sock) => {
+            blackholeSockets.push(sock);
+            sock.resume();
+        });
+        const keeperSockets: net.Socket[] = [];
+        const keeperServer = net.createServer((sock) => {
+            keeperSockets.push(sock);
+            sock.on('data', () => {
+                sock.write('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+            });
+        });
+
+        await Promise.all([
+            new Promise<void>((res) => blackholeServer.listen(basePort + 1, '127.0.0.1', () => res())),
+            new Promise<void>((res) => keeperServer.listen(basePort + 3, '127.0.0.1', () => res()))
+        ]);
+
+        try {
+            setMockRemoteEnvironment(true);
+            watchdog.resetState();
+
+            const t0 = Date.now();
+            const metrics = await watchdog.probe({ remotePort: basePort, remoteHost: '127.0.0.1', proxyType: 'http' });
+            const elapsedMs = Date.now() - t0;
+
+            assert.strictEqual(metrics.state, 'HEALTHY');
+            assert.strictEqual(metrics.isRelaying, true);
+            assert.strictEqual(metrics.activeTunnelPort, basePort + 3);
+            assert.ok(elapsedMs < 1500, `Expected fast concurrent failover to keeper port, took ${elapsedMs}ms`);
+        } finally {
+            watchdog.resetState();
+            setMockRemoteEnvironment(undefined);
+            await relay.stopRelay();
+            for (const s of [...blackholeSockets, ...keeperSockets]) {
+                s.destroy();
+            }
+            await Promise.all([
+                new Promise<void>((res) => blackholeServer.close(() => res())),
+                new Promise<void>((res) => keeperServer.close(() => res()))
+            ]);
+        }
+    });
+
+    test('watchdog uses graduated primaryHealCooldownUntil on repeated EADDRINUSE failures', async function (this: Mocha.Context) {
+        this.timeout(10000);
+        const watchdog = TunnelWatchdog.getInstance();
+        const relay = IngressRelay.getInstance();
+        const basePort = await findFreeContiguousPortBlock(6);
+
+        const occupiedSockets: net.Socket[] = [];
+        const occupiedPrimary = net.createServer((sock) => {
+            occupiedSockets.push(sock);
+            sock.on('data', () => {
+                sock.write('NOT_A_PROXY\r\n');
+                sock.end();
+            });
+        });
+        const keeperSockets: net.Socket[] = [];
+        const keeperServer = net.createServer((sock) => {
+            keeperSockets.push(sock);
+            sock.on('data', () => {
+                sock.write('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+            });
+        });
+
+        await Promise.all([
+            new Promise<void>((res) => occupiedPrimary.listen(basePort, '127.0.0.1', () => res())),
+            new Promise<void>((res) => keeperServer.listen(basePort + 3, '127.0.0.1', () => res()))
+        ]);
+
+        try {
+            setMockRemoteEnvironment(true);
+            watchdog.resetState();
+
+            const m1 = await watchdog.probe({ remotePort: basePort, remoteHost: '127.0.0.1', proxyType: 'http' });
+            assert.strictEqual(m1.state, 'HEALTHY');
+            assert.strictEqual(m1.activeTunnelPort, basePort + 3);
+            assert.strictEqual(m1.isRelaying, false);
+
+            const firstCooldownRemaining =
+                (watchdog as unknown as { primaryHealCooldownUntil: number }).primaryHealCooldownUntil - Date.now();
+            assert.ok(
+                firstCooldownRemaining > 0 && firstCooldownRemaining <= 10000,
+                `Expected short ~5s first cooldown, got ${firstCooldownRemaining}ms`
+            );
+
+            // Simulate 5s cooldown expiration and verify second EADDRINUSE escalates to ~60s cooldown
+            (watchdog as unknown as { primaryHealCooldownUntil: number }).primaryHealCooldownUntil = 1;
+            const m2 = await watchdog.probe({ remotePort: basePort, remoteHost: '127.0.0.1', proxyType: 'http' });
+            assert.strictEqual(m2.state, 'HEALTHY');
+            assert.strictEqual(m2.activeTunnelPort, basePort + 3);
+
+            const secondCooldownRemaining =
+                (watchdog as unknown as { primaryHealCooldownUntil: number }).primaryHealCooldownUntil - Date.now();
+            assert.ok(
+                secondCooldownRemaining >= 30000,
+                `Expected escalated ~60s second cooldown, got ${secondCooldownRemaining}ms`
+            );
+        } finally {
+            watchdog.resetState();
+            setMockRemoteEnvironment(undefined);
+            await relay.stopRelay();
+            for (const s of [...occupiedSockets, ...keeperSockets]) {
+                s.destroy();
+            }
+            await Promise.all([
+                new Promise<void>((res) => occupiedPrimary.close(() => res())),
+                new Promise<void>((res) => keeperServer.close(() => res()))
+            ]);
+        }
+    });
+
+    test('watchdog stops stale IngressRelay when remotePort changes', async function (this: Mocha.Context) {
+        this.timeout(10000);
+        const watchdog = TunnelWatchdog.getInstance();
+        const relay = IngressRelay.getInstance();
+        const basePort = await findFreeContiguousPortBlock(6);
+        const oldListenPort = basePort;
+        const oldFallbackPort = basePort + 3;
+        const newPort = basePort + 5;
+
+        const newPortSockets: net.Socket[] = [];
+        const newPortServer = net.createServer((sock) => {
+            newPortSockets.push(sock);
+            sock.on('data', () => {
+                sock.write('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+            });
+        });
+        await new Promise<void>((res) => newPortServer.listen(newPort, '127.0.0.1', () => res()));
+
+        try {
+            assert.strictEqual(await relay.startRelay(oldListenPort, oldFallbackPort, [oldFallbackPort]), true);
+            assert.strictEqual(relay.isRelaying(), true);
+
+            setMockRemoteEnvironment(true);
+            watchdog.resetState();
+
+            const metrics = await watchdog.probe({ remotePort: newPort, remoteHost: '127.0.0.1', proxyType: 'http' });
+            assert.strictEqual(relay.isRelaying(), false, 'Stale relay bound to oldListenPort should be stopped');
+            assert.strictEqual(metrics.state, 'HEALTHY');
+            assert.strictEqual(metrics.isRelaying, false);
+            assert.strictEqual(metrics.activeTunnelPort, newPort);
+        } finally {
+            watchdog.resetState();
+            setMockRemoteEnvironment(undefined);
+            await relay.stopRelay();
+            for (const s of newPortSockets) {
+                s.destroy();
+            }
+            await new Promise<void>((res) => newPortServer.close(() => res()));
         }
     });
 });

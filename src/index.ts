@@ -65,8 +65,9 @@ function applyRemoteProxyEnvironment(
     port: number,
     proxyType: string
 ): void {
-    const proxyUrl = `http://${host}:${port}`;
-    const allProxyUrl = `${proxyType}://${host}:${port}`;
+    const scheme = proxyType.toLowerCase() === 'socks5' ? 'socks5h' : 'http';
+    const proxyUrl = `${scheme}://${host}:${port}`;
+    const allProxyUrl = `${scheme}://${host}:${port}`;
     const noProxy = process.env.no_proxy || process.env.NO_PROXY || 'localhost,127.0.0.1,::1';
 
     process.env.http_proxy = proxyUrl;
@@ -143,10 +144,15 @@ async function refreshAllStatus(): Promise<ProxyStatus> {
         };
     } else {
         const proxyType = config.get<string>(CFG_PROXY_TYPE, DEFAULT_PROXY_TYPE);
-        const watchdogMetrics = TunnelWatchdog.getInstance().getMetrics();
+        const watchdog = TunnelWatchdog.getInstance();
+        let watchdogMetrics = watchdog.getMetrics();
         const isWatchdogFresh = (Date.now() - watchdogMetrics.lastChecked.getTime()) < 20000;
+        if (!isWatchdogFresh) {
+            watchdogMetrics = await watchdog.probe();
+        }
         const effectiveCheckPort = watchdogMetrics.activeTunnelPort || remotePort;
-        const remoteReachable = isWatchdogFresh
+        const isFreshAfterProbe = (Date.now() - watchdogMetrics.lastChecked.getTime()) < 20000;
+        const remoteReachable = isFreshAfterProbe
             ? (watchdogMetrics.state === 'HEALTHY')
             : (await TunnelManager.checkProxyL7(remoteHost, effectiveCheckPort, proxyType, 1500)).ok;
         const lsProcess = await Provisioner.getLanguageServerProcess();
@@ -208,7 +214,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         await Provisioner.runSetupSilently(host, port, type, context.extensionUri.fsPath);
                     }
                     await refreshAllStatus();
-                }
+                },
+                context.extensionUri.fsPath
             );
         }),
 
@@ -284,7 +291,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             const type = config.get<string>(CFG_PROXY_TYPE, DEFAULT_PROXY_TYPE);
             applyRemoteProxyEnvironment(context, host, port, type);
             await refreshAllStatus();
-            vscode.window.showInformationMessage(`[AG-Wormhole] Restored terminal proxy injection (http://${host}:${port}).`);
+            const scheme = type.toLowerCase() === 'socks5' ? 'socks5h' : 'http';
+            vscode.window.showInformationMessage(`[AG-Wormhole] Restored terminal proxy injection (${scheme}://${host}:${port}).`);
         })
     );
 
@@ -322,12 +330,32 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         }
                     }
                 }
-                if ((prevWatchdogState === 'DISCONNECTED' || wasAutoBypassed) && isLinuxPlatform() && Date.now() - lastLsRecoveryRestartMs > 60000) {
+                if (isLinuxPlatform() && Date.now() - lastLsRecoveryRestartMs > 60000) {
                     const proc = await Provisioner.getLanguageServerProcess(true);
-                    if (proc && proc.runtimeType === 'legacy' && !proc.isUsingProxy) {
+                    if (proc && proc.runtimeType === 'legacy' && !proc.isUsingProxy && (prevWatchdogState === 'DISCONNECTED' || wasAutoBypassed)) {
                         lastLsRecoveryRestartMs = Date.now();
                         logger.log('Tunnel Watchdog: Legacy Language Server is running unproxied after recovery; restarting to re-enter mgraftcp sandbox.', false);
                         await Provisioner.restartLanguageServer();
+                    } else if (
+                        proc &&
+                        proc.runtimeType === 'agy' &&
+                        proc.ppid === process.pid &&
+                        (
+                            ((prevWatchdogState === 'DISCONNECTED' || wasAutoBypassed) && !proc.isUsingProxy) ||
+                            (proc.proxyPort !== undefined && proc.proxyPort !== effectivePort)
+                        )
+                    ) {
+                        lastLsRecoveryRestartMs = Date.now();
+                        const currentProxyLabel = proc.proxyPort !== undefined ? `port ${proc.proxyPort}` : 'direct/unproxied';
+                        logger.log(`Tunnel Watchdog: AGY runtime (PID ${proc.pid}) is bound to ${currentProxyLabel} while active tunnel is on port ${effectivePort}. Prompting window reload.`, false);
+                        vscode.window.showWarningMessage(
+                            `[AG-Wormhole] Antigravity runtime is using ${currentProxyLabel}, but the active tunnel is on port ${effectivePort}. Reload window to reconnect.`,
+                            'Reload Window'
+                        ).then((choice) => {
+                            if (choice === 'Reload Window') {
+                                vscode.commands.executeCommand('workbench.action.reloadWindow');
+                            }
+                        });
                     }
                 }
             }
@@ -447,6 +475,17 @@ async function activateRemote(context: vscode.ExtensionContext): Promise<void> {
     const remoteHost = config.get<string>(CFG_REMOTE_PROXY_HOST, DEFAULT_PROXY_HOST);
     const remotePort = config.get<number>(CFG_REMOTE_PROXY_PORT, DEFAULT_PROXY_PORT);
     const proxyType = config.get<string>(CFG_PROXY_TYPE, DEFAULT_PROXY_TYPE);
+    const autoInjectTerminal = config.get<boolean>(CFG_AUTO_INJECT_TERMINAL_PROXY, true);
+    const proxyScheme = proxyType.toLowerCase() === 'socks5' ? 'socks5h' : 'http';
+
+    // 0. T=0 Optimistic Pre-injection:
+    // Inject default proxy env vars immediately before network probing so that any child process
+    // (such as agy --hub) spawned by ExtensionHost during cold start inherits proxy settings.
+    // Watchdog will auto-bypass only if disconnection persists past the configured threshold.
+    if (autoInjectTerminal && !isTerminalProxyEffectivelyBypassed()) {
+        applyRemoteProxyEnvironment(context, remoteHost, remotePort, proxyType);
+        logger.log(`Optimistically pre-injected proxy environment variables at cold start: ${proxyScheme}://${remoteHost}:${remotePort}`, false);
+    }
 
     // 1. Non-disruptive Readiness Probe:
     // Allow an initial readiness window for native SSH reverse port forwarding to bind,
@@ -483,20 +522,19 @@ async function activateRemote(context: vscode.ExtensionContext): Promise<void> {
                 await Provisioner.reclaimPort(remotePort, remotePort);
             }
 
-            // Only start IngressRelay if a verified live fallback tunnel actually exists
-            // (e.g. from local Keeper or multi-port forward). Never blindly seize remotePort to point
-            // to dead fallback ports when no local tunnel exists at all.
+            // Probe fallback ports in parallel to minimize cold-start latency
             const fallbackPorts = ALL_FALLBACK_PORT_OFFSETS.map(o => remotePort + o);
-            for (const fp of fallbackPorts) {
-                const fpAvail = await TunnelManager.checkPortAvailable(remoteHost, fp, 200);
-                if (fpAvail) {
-                    const fpL7 = await TunnelManager.checkProxyL7(remoteHost, fp, proxyType, 350);
-                    if (fpL7.ok) {
-                        liveFallbackPort = fp;
-                        break;
+            const fallbackResults = await Promise.all(
+                fallbackPorts.map(async (fp) => {
+                    const fpAvail = await TunnelManager.checkPortAvailable(remoteHost, fp, 200);
+                    if (!fpAvail) {
+                        return undefined;
                     }
-                }
-            }
+                    const fpL7 = await TunnelManager.checkProxyL7(remoteHost, fp, proxyType, 350);
+                    return fpL7.ok ? fp : undefined;
+                })
+            );
+            liveFallbackPort = fallbackResults.find((fp): fp is number => fp !== undefined);
 
             if (liveFallbackPort) {
                 logger.log(`Activating IngressRelay: bridging port ${remotePort} -> live fallback port ${liveFallbackPort}`, false);
@@ -506,11 +544,6 @@ async function activateRemote(context: vscode.ExtensionContext): Promise<void> {
                 }
             } else {
                 logger.log(`No active fallback tunnels detected; keeping port ${remotePort} unblocked for incoming SSH forwards.`, false);
-                const autoBypass = config.get<boolean>(CFG_AUTO_BYPASS_TERMINAL_ON_DISCONNECTED, true);
-                if (autoBypass) {
-                    isAutoProxyBypassed = true;
-                    logger.log('Cold start without active tunnel: deferred terminal proxy injection until tunnel is established.', false);
-                }
             }
         }
     }
@@ -519,20 +552,23 @@ async function activateRemote(context: vscode.ExtensionContext): Promise<void> {
         ? liveFallbackPort
         : remotePort;
 
-    // 2. Auto-inject terminal and extension-host proxy environment variables if enabled and not bypassed
-    const autoInjectTerminal = config.get<boolean>(CFG_AUTO_INJECT_TERMINAL_PROXY, true);
-    if (autoInjectTerminal && !isTerminalProxyEffectivelyBypassed()) {
+    // 2. Update proxy environment if effective port shifted to an unrelayed fallback port
+    if (autoInjectTerminal && !isTerminalProxyEffectivelyBypassed() && effectiveRemotePort !== remotePort) {
         applyRemoteProxyEnvironment(context, remoteHost, effectiveRemotePort, proxyType);
-        logger.log(`Injected proxy environment variables into remote terminals: http://${remoteHost}:${effectiveRemotePort}`, false);
+        logger.log(`Updated proxy environment variables to verified fallback port: ${proxyScheme}://${remoteHost}:${effectiveRemotePort}`, false);
     }
 
     await Provisioner.ensureExecutablePermissions(extensionPath);
 
     context.subscriptions.push(
         vscode.commands.registerCommand(CMD_SETUP, async () => {
+            const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+            const host = cfg.get<string>(CFG_REMOTE_PROXY_HOST, DEFAULT_PROXY_HOST);
+            const port = cfg.get<number>(CFG_REMOTE_PROXY_PORT, DEFAULT_PROXY_PORT);
+            const type = cfg.get<string>(CFG_PROXY_TYPE, DEFAULT_PROXY_TYPE);
             const terminal = vscode.window.createTerminal('AG-Wormhole Setup');
             terminal.show();
-            const script = await Provisioner.generateSetupScriptContent(remoteHost, remotePort, proxyType, extensionPath);
+            const script = await Provisioner.generateSetupScriptContent(host, port, type, extensionPath);
             terminal.sendText(`cat > /tmp/ag_wormhole_setup.sh << 'EOF'\n${script}\nEOF`);
             terminal.sendText('bash /tmp/ag_wormhole_setup.sh');
         }),
@@ -545,12 +581,20 @@ async function activateRemote(context: vscode.ExtensionContext): Promise<void> {
         }),
 
         vscode.commands.registerCommand(CMD_CHECK_PROXY, async () => {
-            const l7 = await TunnelManager.checkProxyL7(remoteHost, remotePort, proxyType, 2000);
+            const cfg = vscode.workspace.getConfiguration(CONFIG_SECTION);
+            const host = cfg.get<string>(CFG_REMOTE_PROXY_HOST, DEFAULT_PROXY_HOST);
+            const port = cfg.get<number>(CFG_REMOTE_PROXY_PORT, DEFAULT_PROXY_PORT);
+            const type = cfg.get<string>(CFG_PROXY_TYPE, DEFAULT_PROXY_TYPE);
+            const wdMetrics = TunnelWatchdog.getInstance().getMetrics();
+            const effectivePort = (!wdMetrics.isRelaying && wdMetrics.activeTunnelPort)
+                ? wdMetrics.activeTunnelPort
+                : port;
+            const l7 = await TunnelManager.checkProxyL7(host, effectivePort, type, 2000);
             await refreshAllStatus();
             vscode.window.showInformationMessage(
                 l7.ok
-                    ? `[AG-Wormhole] Ingress endpoint ${remoteHost}:${remotePort} is reachable (${l7.message}).`
-                    : `[AG-Wormhole] Ingress endpoint ${remoteHost}:${remotePort} is UNREACHABLE (${l7.message}).`
+                    ? `[AG-Wormhole] Ingress endpoint ${host}:${effectivePort} is reachable (${l7.message}).`
+                    : `[AG-Wormhole] Ingress endpoint ${host}:${effectivePort} is UNREACHABLE (${l7.message}).`
             );
         })
     );
@@ -563,12 +607,17 @@ async function activateRemote(context: vscode.ExtensionContext): Promise<void> {
                 const p = cfg.get<number>(CFG_REMOTE_PROXY_PORT, DEFAULT_PROXY_PORT);
                 const t = cfg.get<string>(CFG_PROXY_TYPE, DEFAULT_PROXY_TYPE);
                 const inject = cfg.get<boolean>(CFG_AUTO_INJECT_TERMINAL_PROXY, true);
+                const relay = IngressRelay.getInstance();
+                if (relay.isRelaying() && relay.getRelayInfo().listeningPort !== p) {
+                    await relay.stopRelay();
+                }
                 if (!inject) {
                     clearRemoteProxyEnvironment(context);
                 } else if (!isTerminalProxyEffectivelyBypassed()) {
                     applyRemoteProxyEnvironment(context, h, p, t);
                 }
                 await Provisioner.runSetupSilently(h, p, t, extensionPath);
+                await TunnelWatchdog.getInstance().probe();
                 await refreshAllStatus();
             }
         })

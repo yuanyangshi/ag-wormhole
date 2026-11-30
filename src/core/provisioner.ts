@@ -11,7 +11,7 @@ import { promisify } from 'util';
 import { logger } from '../shared/logger';
 import { LanguageServerProcessInfo, SshTunnelPortProbeState } from '../shared/types';
 import { getSystemArchitecture } from '../shared/environment';
-import { ALL_FALLBACK_PORT_OFFSETS } from '../shared/constants';
+import { ALL_FALLBACK_PORT_OFFSETS, KEEPER_PORT_OFFSET } from '../shared/constants';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -261,6 +261,7 @@ export class Provisioner {
             if (parsed.legacyCandidate) {
                 const info: LanguageServerProcessInfo = {
                     pid: parsed.legacyCandidate.pid,
+                    ppid: parsed.legacyCandidate.ppid,
                     isPersistent: parsed.legacyCandidate.isPersistent,
                     isUsingProxy: parsed.legacyCandidate.isTracedByMgraftcp,
                     runtimeType: 'legacy'
@@ -273,18 +274,28 @@ export class Provisioner {
                 const chosen = parsed.agyCandidate;
                 let envReadable = false;
                 let hasProxyEnv = false;
+                let proxyPort: number | undefined;
                 try {
                     const envRaw = await fs.readFile(`/proc/${chosen.pid}/environ`, 'utf-8');
                     envReadable = true;
                     hasProxyEnv = /HTTP_PROXY=|HTTPS_PROXY=|http_proxy=|https_proxy=|ALL_PROXY=|all_proxy=/i.test(envRaw);
+                    const portMatch = envRaw.match(/(?:HTTPS_PROXY|https_proxy|HTTP_PROXY|http_proxy|ALL_PROXY|all_proxy)=[^\0]*?:(\d+)/);
+                    if (portMatch) {
+                        const parsedPort = parseInt(portMatch[1], 10);
+                        if (!isNaN(parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
+                            proxyPort = parsedPort;
+                        }
+                    }
                 } catch {
                     // Fallback when /proc/<pid>/environ is restricted
                 }
                 const stateConfigured = await Provisioner.isAgyRuntimeConfigured();
                 const info: LanguageServerProcessInfo = {
                     pid: chosen.pid,
+                    ppid: chosen.ppid,
                     isPersistent: false,
                     isUsingProxy: envReadable ? hasProxyEnv : stateConfigured,
+                    proxyPort,
                     runtimeType: 'agy'
                 };
                 Provisioner.cachedLsInfo = { info, timestamp: now };
@@ -337,27 +348,35 @@ export class Provisioner {
     }
 
     /**
+     * Format `~/.ag-wormhole/proxy.env` content using `socks5h://` for SOCKS5 or `http://` for HTTP.
+     */
+    public static formatProxyEnvContent(host: string, port: number, proxyType: string): string {
+        const proxyAddr = `${host}:${port}`;
+        const scheme = proxyType.toLowerCase() === 'socks5' ? 'socks5h' : 'http';
+        return [
+            '# AG-Wormhole Environment Variables',
+            '# Source this file in tmux, screen, nohup, or external terminal sessions:',
+            '#   source ~/.ag-wormhole/proxy.env',
+            `export http_proxy="${scheme}://${proxyAddr}"`,
+            `export https_proxy="${scheme}://${proxyAddr}"`,
+            `export HTTP_PROXY="${scheme}://${proxyAddr}"`,
+            `export HTTPS_PROXY="${scheme}://${proxyAddr}"`,
+            `export all_proxy="${scheme}://${proxyAddr}"`,
+            `export ALL_PROXY="${scheme}://${proxyAddr}"`,
+            'export no_proxy="localhost,127.0.0.1,::1"',
+            'export NO_PROXY="localhost,127.0.0.1,::1"',
+            ''
+        ].join('\n');
+    }
+
+    /**
      * Atomically synchronize ~/.ag-wormhole/proxy.env for external shells (tmux/screen/nohup)
      */
     public static async syncProxyEnvHelper(host: string, port: number, proxyType: string): Promise<void> {
         const envDir = path.join(os.homedir(), '.ag-wormhole');
         const envFile = path.join(envDir, 'proxy.env');
         const envTmp = `${envFile}.tmp.${process.pid}`;
-        const proxyAddr = `${host}:${port}`;
-        const content = [
-            '# AG-Wormhole Environment Variables',
-            '# Source this file in tmux, screen, nohup, or external terminal sessions:',
-            '#   source ~/.ag-wormhole/proxy.env',
-            `export http_proxy="http://${proxyAddr}"`,
-            `export https_proxy="http://${proxyAddr}"`,
-            `export HTTP_PROXY="http://${proxyAddr}"`,
-            `export HTTPS_PROXY="http://${proxyAddr}"`,
-            `export all_proxy="${proxyType}://${proxyAddr}"`,
-            `export ALL_PROXY="${proxyType}://${proxyAddr}"`,
-            'export no_proxy="localhost,127.0.0.1,::1"',
-            'export NO_PROXY="localhost,127.0.0.1,::1"',
-            ''
-        ].join('\n');
+        const content = Provisioner.formatProxyEnvContent(host, port, proxyType);
 
         await fs.mkdir(envDir, { recursive: true });
         await fs.writeFile(envTmp, content, 'utf-8');
@@ -490,24 +509,24 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
         }
 
         let pidsRaw = '';
-        // Strategy 1: lsof filtered strictly to TCP LISTEN state (never match client connections)
+        // Strategy 1: ss listening socket inspection (netlink-based, immune to sluggish NFS/FUSE hangs)
         try {
-            const { stdout } = await execAsync(`lsof -nP -t -iTCP:${port} -sTCP:LISTEN 2>/dev/null || true`);
-            pidsRaw = stdout.trim();
+            const { stdout } = await execAsync(`ss -lptn "sport = :${port}" 2>/dev/null || true`, { timeout: 2500 });
+            const matches = stdout.match(/pid=(\d+)/g);
+            if (matches) {
+                pidsRaw = matches.map(m => m.replace('pid=', '')).join(' ');
+            }
         } catch {
-            // Ignore failure
+            // Ignore ss failure
         }
 
-        // Strategy 2: Fallback to ss listening socket inspection (-l restricts to LISTEN)
+        // Strategy 2: Fallback to lsof filtered strictly to TCP LISTEN state with bounded timeout
         if (!pidsRaw) {
             try {
-                const { stdout } = await execAsync(`ss -lptn "sport = :${port}" 2>/dev/null || true`);
-                const matches = stdout.match(/pid=(\d+)/g);
-                if (matches) {
-                    pidsRaw = matches.map(m => m.replace('pid=', '')).join(' ');
-                }
+                const { stdout } = await execAsync(`lsof -nP -t -iTCP:${port} -sTCP:LISTEN 2>/dev/null || true`, { timeout: 2500 });
+                pidsRaw = stdout.trim();
             } catch {
-                // Ignore ss failure
+                // Ignore failure
             }
         }
 
@@ -529,7 +548,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
             return false;
         }
         try {
-            const { stdout } = await execAsync(`ss -ltn "sport = :${port}" 2>/dev/null || true`);
+            const { stdout } = await execAsync(`ss -ltn "sport = :${port}" 2>/dev/null || true`, { timeout: 2500 });
             if (/\bLISTEN\b/.test(stdout)) {
                 return true;
             }
@@ -563,7 +582,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
      */
     public static async getStuckSendQueueBytes(): Promise<number> {
         try {
-            const { stdout } = await execAsync('ss -tn "( sport = :22 )" 2>/dev/null || true');
+            const { stdout } = await execAsync('ss -tn "( sport = :22 )" 2>/dev/null || true', { timeout: 2500 });
             return Provisioner.parseStuckSendQueueBytes(stdout);
         } catch {
             return 0;
@@ -575,7 +594,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
      */
     public static async getUnprivilegedUserSshdPids(): Promise<number[]> {
         try {
-            const { stdout } = await execAsync('pgrep -u $(id -u) sshd 2>/dev/null || true');
+            const { stdout } = await execAsync('pgrep -u $(id -u) sshd 2>/dev/null || true', { timeout: 2500 });
             return Array.from(new Set(
                 stdout.trim().split(/\s+/).map(p => parseInt(p, 10)).filter(p => !isNaN(p) && p > 0)
             ));
@@ -909,7 +928,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
         // 2. Protect active dedicated background keeper listener on (basePort ?? port) + 3 when its SSH session is alive.
         // Using basePort ensures reclaiming fallback ports (e.g. 7891, 7892) still protects the keeper on 7893.
         const effectiveBasePort = basePort ?? port;
-        const keeperPort = effectiveBasePort + 3;
+        const keeperPort = effectiveBasePort + KEEPER_PORT_OFFSET;
         if (keeperPort > 0 && keeperPort <= 65535) {
             const isKeeperPortAlive = await Provisioner.isKeeperSshSessionAlive(keeperPort, 500);
 
@@ -933,12 +952,12 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
                             }
                         }
                     }
-                    if (!matchedByInode) {
+                    if (!matchedByInode && port !== keeperPort) {
                         let newestKeeperPid: number | null = null;
                         let newestKeeperStart = -1;
                         for (const sshdPid of userSshdPids) {
                             try {
-                                const { stdout: childrenOut } = await execAsync(`pgrep -P ${sshdPid} 2>/dev/null || true`);
+                                const { stdout: childrenOut } = await execAsync(`pgrep -P ${sshdPid} 2>/dev/null || true`, { timeout: 2500 });
                                 if (childrenOut.trim().length === 0) {
                                     const startTicks = await Provisioner.getProcessStartTimeTicks(sshdPid);
                                     if (startTicks !== null && startTicks > newestKeeperStart) {
@@ -989,7 +1008,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
         }
 
         try {
-            const { stdout: cmdOut } = await execAsync(`ps -p ${pid} -o comm=,args= 2>/dev/null || true`);
+            const { stdout: cmdOut } = await execAsync(`ps -p ${pid} -o comm=,args= 2>/dev/null || true`, { timeout: 2500 });
             const cmdLine = cmdOut.trim().toLowerCase();
             if (!cmdLine) {
                 return false;
@@ -1011,7 +1030,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
             // Never kill an sshd that still has live child processes (e.g. `sh` or `bash -s`), because
             // Remote-SSH routinely maintains multiple concurrent sshd sessions across windows/multiplexed channels.
             if (cmdLine.includes('sshd')) {
-                const { stdout: childrenOut } = await execAsync(`pgrep -P ${pid} 2>/dev/null || true`);
+                const { stdout: childrenOut } = await execAsync(`pgrep -P ${pid} 2>/dev/null || true`, { timeout: 2500 });
                 if (childrenOut.trim().length === 0) {
                     return true;
                 }
@@ -1086,7 +1105,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
                     continue;
                 }
                 try {
-                    await execAsync(`kill -15 ${pid} 2>/dev/null || true`);
+                    await execAsync(`kill -15 ${pid} 2>/dev/null || true`, { timeout: 2500 });
                     // Poll rapidly (up to 120ms) for graceful exit before issuing SIGKILL
                     for (let i = 0; i < 6; i++) {
                         await new Promise(resolve => setTimeout(resolve, 20));
@@ -1096,7 +1115,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
                             break;
                         }
                     }
-                    await execAsync(`kill -9 ${pid} 2>/dev/null || true`);
+                    await execAsync(`kill -9 ${pid} 2>/dev/null || true`, { timeout: 2500 });
                     pidsKilled.push(pid);
                 } catch {
                     // Ignore individual kill errors
@@ -1144,7 +1163,7 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
      */
     public static async reclaimPortRange(
         basePort: number,
-        count: number = 4
+        count: number = ALL_FALLBACK_PORT_OFFSETS.length + 1
     ): Promise<{ success: boolean; message: string; pidsKilled: number[] }> {
         const allKilled: number[] = [];
         for (let i = 0; i < count; i++) {
@@ -1300,12 +1319,12 @@ echo "[AG-Wormhole] Rollback complete: $RESTORED binary file(s) restored, runtim
             ];
 
             // 1. Remove temporary setup and state artifacts
-            await execAsync('rm -rf /tmp/ag_wormhole_* /tmp/*wormhole*.sh /tmp/wormhole_* 2>/dev/null || true');
+            await execAsync('rm -rf /tmp/ag_wormhole_* /tmp/*wormhole*.sh /tmp/wormhole_* 2>/dev/null || true', { timeout: 5000 });
 
             // 2. Clean temporary files in server workspaces
             for (const dir of serverDirs) {
                 try {
-                    await execAsync(`find "${dir}" -maxdepth 3 -name "*.tmp.*" -type f -delete 2>/dev/null || true`);
+                    await execAsync(`find "${dir}" -maxdepth 3 -name "*.tmp.*" -type f -delete 2>/dev/null || true`, { timeout: 5000 });
                 } catch {
                     // Ignore workspace missing
                 }

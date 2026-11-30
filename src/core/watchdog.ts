@@ -70,6 +70,10 @@ export class TunnelWatchdog {
     private readonly prolongedFailureThreshold = 12; // ~1 minute persistent failure, enter smart backoff
     private readonly fastConfirmDelayMs = 2000; // 2s confirmation probe after initial degradation
     private readonly reclaimCooldownMs = 15000; // 15s between automatic port reclaim attempts
+    private readonly transientPrimaryHealCooldownMs = 5000; // 5s short cooldown on first EADDRINUSE during peer IDE teardown
+    private readonly primaryHealCooldownMs = 60000; // 60s cooldown when primary port remains un-reclaimable (EADDRINUSE)
+    private primaryHealCooldownUntil = 0;
+    private consecutivePrimaryBindFailures = 0;
 
     private constructor() {
         this.metrics = {
@@ -160,6 +164,8 @@ export class TunnelWatchdog {
         this.isProbing = false;
         this.isMutedForSession = false;
         this.probeCount = 0;
+        this.primaryHealCooldownUntil = 0;
+        this.consecutivePrimaryBindFailures = 0;
         this.metrics = {
             state: 'HEALTHY',
             consecutiveFailures: 0,
@@ -213,7 +219,12 @@ export class TunnelWatchdog {
     /**
      * Actively probe tunnel endpoints and handle degradation
      */
-    public async probe(): Promise<WatchdogMetrics> {
+    public async probe(overrides?: {
+        localPort?: number;
+        remotePort?: number;
+        remoteHost?: string;
+        proxyType?: string;
+    }): Promise<WatchdogMetrics> {
         if (this.isProbing) {
             return this.getMetrics();
         }
@@ -240,6 +251,19 @@ export class TunnelWatchdog {
                 // Fallback for non-vscode standalone execution
             }
 
+            if (overrides?.remoteHost !== undefined) {
+                remoteHost = overrides.remoteHost;
+            }
+            if (overrides?.remotePort !== undefined) {
+                remotePort = overrides.remotePort;
+            }
+            if (overrides?.localPort !== undefined) {
+                localPort = overrides.localPort;
+            }
+            if (overrides?.proxyType !== undefined) {
+                proxyType = overrides.proxyType;
+            }
+
             if (isRunningLocally() && !enableLocalForwarding) {
                 this.metrics.state = 'HEALTHY';
                 this.metrics.consecutiveFailures = 0;
@@ -264,16 +288,36 @@ export class TunnelWatchdog {
                 }
             }
 
-            const relayInfo = IngressRelay.getInstance().getRelayInfo();
+            let relayInfo = IngressRelay.getInstance().getRelayInfo();
+            if (
+                isRunningRemotely() &&
+                relayInfo.isRelaying &&
+                relayInfo.listeningPort !== undefined &&
+                relayInfo.listeningPort !== remotePort
+            ) {
+                logger.log(
+                    `Tunnel Watchdog: Remote proxy port changed (${relayInfo.listeningPort} -> ${remotePort}); stopping stale IngressRelay.`,
+                    false
+                );
+                await IngressRelay.getInstance().stopRelay();
+                this.metrics.isRelaying = false;
+                this.metrics.activeTunnelPort = undefined;
+                this.primaryHealCooldownUntil = 0;
+                this.consecutivePrimaryBindFailures = 0;
+                relayInfo = IngressRelay.getInstance().getRelayInfo();
+            }
             let probePort: number;
             if (isRunningRemotely()) {
+                const cooldownExpired =
+                    this.primaryHealCooldownUntil > 0 && Date.now() >= this.primaryHealCooldownUntil;
                 if (relayInfo.isRelaying && relayInfo.targetPort) {
                     probePort = relayInfo.targetPort;
                 } else if (
                     this.metrics.state === 'HEALTHY' &&
                     this.metrics.activeTunnelPort &&
                     this.metrics.activeTunnelPort !== remotePort &&
-                    this.probeCount % 6 !== 0
+                    !cooldownExpired &&
+                    (this.probeCount % 6 !== 0 || Date.now() < this.primaryHealCooldownUntil)
                 ) {
                     probePort = this.metrics.activeTunnelPort;
                 } else {
@@ -312,6 +356,10 @@ export class TunnelWatchdog {
 
             if (isReachable && l7Result?.ok) {
                 this.fastConfirmRetries = 0;
+                if (probePort === remotePort) {
+                    this.primaryHealCooldownUntil = 0;
+                    this.consecutivePrimaryBindFailures = 0;
+                }
                 if (isRunningRemotely() && !relayInfo.isRelaying && probePort !== remotePort) {
                     verifiedDirectPort = probePort;
                 }
@@ -328,80 +376,92 @@ export class TunnelWatchdog {
                 const fallbackPorts = ALL_FALLBACK_PORT_OFFSETS.map(o => remotePort + o);
                 let recoveredViaFallback = false;
 
-                for (const fp of fallbackPorts) {
-                    if (fp === probePort && !isReachable) {
-                        continue;
-                    }
-                    const fpPids = await Provisioner.getListeningPids(fp);
-                    // If primary port is reachable and owned by the exact same live sshd PID as the fallback port,
-                    // it is NOT a zombie collision; skip failover to avoid disrupting the active session.
-                    const sharesSameOwner =
-                        primaryPids.length > 0 &&
-                        fpPids.length > 0 &&
-                        primaryPids.some(pid => fpPids.includes(pid));
+                const fp = await this.findFirstHealthyFallbackPort(
+                    remoteHost,
+                    fallbackPorts,
+                    probePort,
+                    isReachable,
+                    primaryPids,
+                    proxyType
+                );
 
-                    if (sharesSameOwner) {
-                        continue;
+                if (fp !== null) {
+                    // On unprivileged Linux hosts, getListeningPids() returns [] for sshd workers so
+                    // sharesSameOwner cannot detect when primaryPort and fallbackPort share the same
+                    // sshd process. Quickly re-verify primaryPort before failing over.
+                    if (!wasRelaying && primaryPids.length === 0) {
+                        const primaryNow = await TunnelManager.checkProxyL7(remoteHost, remotePort, proxyType, 1000);
+                        if (primaryNow.ok) {
+                            l7Result = primaryNow;
+                            verifiedDirectPort = remotePort;
+                            this.primaryHealCooldownUntil = 0;
+                            this.consecutivePrimaryBindFailures = 0;
+                            this.fastConfirmRetries = 0;
+                            recoveredViaFallback = true;
+                        }
                     }
-
-                    const fpReachable = await TunnelManager.checkPortAvailable(remoteHost, fp, 1500);
-                    if (fpReachable) {
-                        const fpL7 = await TunnelManager.checkProxyL7(remoteHost, fp, proxyType, 2000);
-                        if (fpL7.ok) {
-                            // On unprivileged Linux hosts, getListeningPids() returns [] for sshd workers so
-                            // sharesSameOwner cannot detect when primaryPort and fallbackPort share the same
-                            // sshd process. Quickly re-verify primaryPort before failing over.
-                            if (!wasRelaying && primaryPids.length === 0) {
-                                const primaryNow = await TunnelManager.checkProxyL7(remoteHost, remotePort, proxyType, 1000);
-                                if (primaryNow.ok) {
-                                    l7Result = primaryNow;
-                                    verifiedDirectPort = remotePort;
-                                    this.fastConfirmRetries = 0;
-                                    recoveredViaFallback = true;
-                                    break;
-                                }
-                            }
-                            logger.log(`Tunnel Watchdog: Detected active fallback SSH tunnel on port ${fp}. Auto-healing primary port ${remotePort}...`, false);
-                            if (wasRelaying) {
-                                IngressRelay.getInstance().updateTargetPort(fp);
+                    if (!recoveredViaFallback && !wasRelaying && Date.now() < this.primaryHealCooldownUntil) {
+                        l7Result = { ok: true, message: `Active tunnel verified on fallback port ${fp}`, reason: 'ok' };
+                        verifiedDirectPort = fp;
+                        this.metrics.activeTunnelPort = fp;
+                        this.metrics.isRelaying = false;
+                        this.fastConfirmRetries = 0;
+                        recoveredViaFallback = true;
+                    }
+                    if (!recoveredViaFallback) {
+                        logger.log(`Tunnel Watchdog: Detected active fallback SSH tunnel on port ${fp}. Auto-healing primary port ${remotePort}...`, false);
+                        if (wasRelaying) {
+                            IngressRelay.getInstance().updateTargetPort(fp);
+                            l7Result = { ok: true, message: `Relayed via active tunnel port ${fp}`, reason: 'ok' };
+                            this.metrics.activeTunnelPort = fp;
+                            this.metrics.isRelaying = true;
+                            this.primaryHealCooldownUntil = 0;
+                            this.consecutivePrimaryBindFailures = 0;
+                            this.fastConfirmRetries = 0;
+                            recoveredViaFallback = true;
+                        } else {
+                            await Provisioner.reclaimPort(remotePort, remotePort);
+                            const relaySuccess = await IngressRelay.getInstance().startRelay(remotePort, fp, fallbackPorts);
+                            if (relaySuccess) {
                                 l7Result = { ok: true, message: `Relayed via active tunnel port ${fp}`, reason: 'ok' };
                                 this.metrics.activeTunnelPort = fp;
                                 this.metrics.isRelaying = true;
+                                this.primaryHealCooldownUntil = 0;
+                                this.consecutivePrimaryBindFailures = 0;
                                 this.fastConfirmRetries = 0;
                                 recoveredViaFallback = true;
-                                break;
                             } else {
-                                await Provisioner.reclaimPort(remotePort, remotePort);
-                                const relaySuccess = await IngressRelay.getInstance().startRelay(remotePort, fp, fallbackPorts);
-                                if (relaySuccess) {
-                                    l7Result = { ok: true, message: `Relayed via active tunnel port ${fp}`, reason: 'ok' };
-                                    this.metrics.activeTunnelPort = fp;
-                                    this.metrics.isRelaying = true;
+                                // Another Extension Host's IngressRelay or a newly bound sshd already holds remotePort.
+                                // Re-verify primary port L7 or treat the verified fallback tunnel as healthy without EADDRINUSE loops.
+                                const primaryRecheck = await TunnelManager.checkProxyL7(remoteHost, remotePort, proxyType, 1800);
+                                if (primaryRecheck.ok) {
+                                    l7Result = primaryRecheck;
+                                    verifiedDirectPort = remotePort;
+                                    this.metrics.activeTunnelPort = remotePort;
+                                    this.primaryHealCooldownUntil = 0;
+                                    this.consecutivePrimaryBindFailures = 0;
                                     this.fastConfirmRetries = 0;
-                                    recoveredViaFallback = true;
-                                    break;
                                 } else {
-                                    // Another Extension Host's IngressRelay or a newly bound sshd already holds remotePort.
-                                    // Re-verify primary port L7 or treat the verified fallback tunnel as healthy without EADDRINUSE loops.
-                                    const primaryRecheck = await TunnelManager.checkProxyL7(remoteHost, remotePort, proxyType, 1800);
-                                    if (primaryRecheck.ok) {
-                                        l7Result = primaryRecheck;
-                                        verifiedDirectPort = remotePort;
-                                        this.metrics.activeTunnelPort = remotePort;
-                                        this.fastConfirmRetries = 0;
-                                    } else {
-                                        l7Result = { ok: true, message: `Active tunnel verified on fallback port ${fp}`, reason: 'ok' };
-                                        verifiedDirectPort = fp;
-                                        this.metrics.activeTunnelPort = fp;
-                                        this.fastConfirmRetries++;
-                                        if (this.fastConfirmRetries <= 3) {
-                                            this.scheduleFastConfirm();
-                                        }
+                                    this.consecutivePrimaryBindFailures++;
+                                    const cooldownMs =
+                                        this.consecutivePrimaryBindFailures === 1
+                                            ? this.transientPrimaryHealCooldownMs
+                                            : this.primaryHealCooldownMs;
+                                    this.primaryHealCooldownUntil = Date.now() + cooldownMs;
+                                    logger.log(
+                                        `Tunnel Watchdog: Primary port ${remotePort} remains occupied (EADDRINUSE); locking onto fallback port ${fp} with ${Math.round(cooldownMs / 1000)}s heal cooldown.`,
+                                        false
+                                    );
+                                    l7Result = { ok: true, message: `Active tunnel verified on fallback port ${fp}`, reason: 'ok' };
+                                    verifiedDirectPort = fp;
+                                    this.metrics.activeTunnelPort = fp;
+                                    this.fastConfirmRetries++;
+                                    if (this.fastConfirmRetries <= 3) {
+                                        this.scheduleFastConfirm();
                                     }
-                                    this.metrics.isRelaying = false;
-                                    recoveredViaFallback = true;
-                                    break;
                                 }
+                                this.metrics.isRelaying = false;
+                                recoveredViaFallback = true;
                             }
                         }
                     }
@@ -661,6 +721,66 @@ export class TunnelWatchdog {
                 }
             }
         }
+    }
+
+    /**
+     * Probe candidate fallback ports concurrently and return the first healthy L7 port.
+     */
+    private async findFirstHealthyFallbackPort(
+        remoteHost: string,
+        fallbackPorts: number[],
+        probePort: number,
+        isReachable: boolean,
+        primaryPids: number[],
+        proxyType: string
+    ): Promise<number | null> {
+        const candidates = fallbackPorts.filter((fp) => !(fp === probePort && !isReachable));
+        if (candidates.length === 0) {
+            return null;
+        }
+        return new Promise((resolve) => {
+            let pending = candidates.length;
+            let settled = false;
+            const finish = (port: number | null) => {
+                if (settled) {
+                    return;
+                }
+                if (port !== null) {
+                    settled = true;
+                    resolve(port);
+                    return;
+                }
+                pending--;
+                if (pending === 0) {
+                    settled = true;
+                    resolve(null);
+                }
+            };
+
+            for (const fp of candidates) {
+                (async () => {
+                    const fpReachable = await TunnelManager.checkPortAvailable(remoteHost, fp, 1500);
+                    if (!fpReachable || settled) {
+                        return null;
+                    }
+                    if (primaryPids.length > 0) {
+                        const fpPids = await Provisioner.getListeningPids(fp);
+                        if (settled) {
+                            return null;
+                        }
+                        const sharesSameOwner =
+                            fpPids.length > 0 && primaryPids.some((pid) => fpPids.includes(pid));
+                        if (sharesSameOwner) {
+                            return null;
+                        }
+                    }
+                    const fpL7 = await TunnelManager.checkProxyL7(remoteHost, fp, proxyType, 2000);
+                    return fpL7.ok ? fp : null;
+                })()
+                    .then((res) => finish(res))
+                    .catch(() => finish(null));
+            }
+        });
     }
 
     /**

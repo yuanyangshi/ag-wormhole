@@ -79,4 +79,44 @@ suite('SSHConfigManager Unit Tests', () => {
         const mainContent = await fs.readFile(mainPath, 'utf-8');
         assert.ok(!mainContent.includes(WORMHOLE_SSH_INCLUDE_LINE), 'Include directive should be removed from main config');
     });
+
+    test('should relocate misplaced Include directive above Host blocks', async () => {
+        const mainPath = SSHConfigManager.getMainConfigPath();
+        await fs.writeFile(
+            mainPath,
+            `Host remote-host\n    HostName 192.0.2.10\n    User example-user\n${WORMHOLE_SSH_INCLUDE_LINE}\n`,
+            'utf-8'
+        );
+
+        await SSHConfigManager.updateConfigFile(7895, 7895, true);
+        const updated = await fs.readFile(mainPath, 'utf-8');
+        const includeIdx = updated.indexOf(WORMHOLE_SSH_INCLUDE_LINE);
+        const hostIdx = updated.indexOf('Host remote-host');
+        assert.ok(includeIdx !== -1 && hostIdx !== -1 && includeIdx < hostIdx, 'Include directive should be relocated before Host blocks');
+    });
+
+    test('should handle concurrent updateConfigFile calls without temp file collisions', async () => {
+        const concurrentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ag-wormhole-concurrent-'));
+        const prevDir = SSHConfigManager.getSSHDir();
+        SSHConfigManager.setCustomSSHDir(concurrentDir);
+        try {
+            await Promise.all([
+                SSHConfigManager.updateConfigFile(7895, 7895, true),
+                SSHConfigManager.updateConfigFile(7895, 7895, true),
+                SSHConfigManager.updateConfigFile(7895, 7895, true)
+            ]);
+
+            const entries = await fs.readdir(concurrentDir);
+            const leftovers = entries.filter((e) => e.endsWith('.tmp'));
+            assert.strictEqual(leftovers.length, 0, `Expected no leftover .tmp files, found: ${leftovers.join(', ')}`);
+
+            const mainContent = await fs.readFile(path.join(concurrentDir, 'config'), 'utf-8');
+            const wormholeContent = await fs.readFile(path.join(concurrentDir, WORMHOLE_SSH_CONFIG_FILENAME), 'utf-8');
+            assert.ok(mainContent.includes(WORMHOLE_SSH_INCLUDE_LINE));
+            assert.ok(wormholeContent.includes('RemoteForward 7895 127.0.0.1:7895'));
+        } finally {
+            SSHConfigManager.setCustomSSHDir(prevDir);
+            await fs.rm(concurrentDir, { recursive: true, force: true }).catch(() => {});
+        }
+    });
 });

@@ -41,7 +41,8 @@ export class StatusPanel {
         panel: vscode.WebviewPanel,
         initialStatus: ProxyStatus,
         private readonly trafficCollector?: TrafficCollector,
-        onConfigSave?: () => Promise<void>
+        onConfigSave?: () => Promise<void>,
+        private readonly extensionPath?: string
     ) {
         this.panel = panel;
         this.currentStatus = initialStatus;
@@ -109,7 +110,8 @@ export class StatusPanel {
         context: vscode.ExtensionContext,
         status: ProxyStatus,
         trafficCollector?: TrafficCollector,
-        onConfigSave?: () => Promise<void>
+        onConfigSave?: () => Promise<void>,
+        extensionPath?: string
     ): StatusPanel {
         const column = vscode.window.activeTextEditor
             ? vscode.window.activeTextEditor.viewColumn
@@ -132,7 +134,7 @@ export class StatusPanel {
             }
         );
 
-        StatusPanel.currentPanel = new StatusPanel(panel, status, trafficCollector, onConfigSave);
+        StatusPanel.currentPanel = new StatusPanel(panel, status, trafficCollector, onConfigSave, extensionPath);
         return StatusPanel.currentPanel;
     }
 
@@ -157,7 +159,7 @@ export class StatusPanel {
         this.isRunningDiagnostics = true;
         this.postMessage({ type: 'diagnosticsStart' });
         try {
-            this.diagnosticReport = await DiagnosticsEngine.runDiagnostics();
+            this.diagnosticReport = await DiagnosticsEngine.runDiagnostics(this.extensionPath);
             this.postMessage({
                 type: 'diagnosticsComplete',
                 report: this.diagnosticReport
@@ -220,7 +222,7 @@ export class StatusPanel {
             : (this.currentStatus.remoteProxyReachable && this.currentStatus.languageServerConfigured);
         const isDegraded = !isLocal && !isOnline && this.currentStatus.watchdogState === 'DEGRADED';
         const statusBadgeClass = isOnline ? 'badge-online' : (isDegraded ? 'badge-warning' : 'badge-offline');
-        const statusBadgeLabel = isOnline ? 'Active' : (isDegraded ? 'Unstable' : 'Degraded');
+        const statusBadgeLabel = isOnline ? 'Active' : (isDegraded ? 'Unstable' : 'Offline');
         const safeRemoteHost = escapeHtml(remoteHost);
         const safeStatusRemoteHost = escapeHtml(this.currentStatus.remoteProxyHost);
 
@@ -463,7 +465,9 @@ export class StatusPanel {
             <div class="metric-row">
                 <span class="metric-label">Remote Ingress (${safeStatusRemoteHost}:${this.currentStatus.remoteProxyPort})</span>
                 <span class="metric-value" style="color: ${this.currentStatus.remoteProxyReachable ? 'var(--success)' : 'var(--error)'};">
-                    ${this.currentStatus.remoteProxyReachable ? 'Reachable' : 'Unreachable'}
+                    ${this.currentStatus.remoteProxyReachable
+                        ? `Reachable${this.currentStatus.activeTunnelPort && this.currentStatus.activeTunnelPort !== this.currentStatus.remoteProxyPort ? ` (${this.currentStatus.isRelaying ? 'Relayed' : 'Active'} via :${this.currentStatus.activeTunnelPort})` : ''}`
+                        : 'Unreachable'}
                 </span>
             </div>
             <div class="metric-row">

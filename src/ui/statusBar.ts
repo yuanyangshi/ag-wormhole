@@ -19,8 +19,8 @@ export class StatusBarController implements vscode.Disposable {
         this.update({
             runningLocation: 'local',
             sshConfigEnabled: false,
-            localProxyPort: 7890,
-            remoteProxyPort: 7890,
+            localProxyPort: 7895,
+            remoteProxyPort: 7895,
             remoteProxyHost: '127.0.0.1',
             localProxyReachable: false,
             remoteProxyReachable: false,
