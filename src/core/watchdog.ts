@@ -624,11 +624,13 @@ export class TunnelWatchdog {
         if (isRunningRemotely()) {
             let autoReclaim = true;
             let proxyType = DEFAULT_PROXY_TYPE;
+            let remoteHost = DEFAULT_PROXY_HOST;
             try {
                 const vscode = require('vscode');
                 const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
                 autoReclaim = config.get(CFG_AUTO_RECLAIM_PORT, true);
                 proxyType = config.get(CFG_PROXY_TYPE, DEFAULT_PROXY_TYPE);
+                remoteHost = config.get(CFG_REMOTE_PROXY_HOST, DEFAULT_PROXY_HOST);
             } catch {
                 // Default true
             }
@@ -649,18 +651,18 @@ export class TunnelWatchdog {
                 if (result.success && result.pidsKilled.length > 0) {
                     logger.log(`Tunnel Watchdog: Terminated ${result.pidsKilled.length} zombie process(es): ${result.pidsKilled.join(', ')}`, false);
                 }
-                // Verify if any fallback port is alive before starting relay
+                // Verify if any fallback port is alive in parallel before starting relay
                 const fallbackPorts = ALL_FALLBACK_PORT_OFFSETS.map(o => remotePort + o);
-                let liveFp: number | undefined;
-                for (const fp of fallbackPorts) {
-                    if (await TunnelManager.checkPortAvailable('127.0.0.1', fp, 200)) {
-                        const fpL7 = await TunnelManager.checkProxyL7('127.0.0.1', fp, proxyType, 300);
-                        if (fpL7.ok) {
-                            liveFp = fp;
-                            break;
+                const fallbackResults = await Promise.all(
+                    fallbackPorts.map(async (fp) => {
+                        if (await TunnelManager.checkPortAvailable(remoteHost, fp, 200)) {
+                            const fpL7 = await TunnelManager.checkProxyL7(remoteHost, fp, proxyType, 300);
+                            return fpL7.ok ? fp : undefined;
                         }
-                    }
-                }
+                        return undefined;
+                    })
+                );
+                const liveFp = fallbackResults.find((fp): fp is number => fp !== undefined);
 
                 if (liveFp) {
                     if (!IngressRelay.getInstance().isRelaying()) {
