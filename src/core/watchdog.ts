@@ -70,7 +70,7 @@ export class TunnelWatchdog {
     private readonly prolongedFailureThreshold = 12; // ~1 minute persistent failure, enter smart backoff
     private readonly fastConfirmDelayMs = 2000; // 2s confirmation probe after initial degradation
     private readonly reclaimCooldownMs = 15000; // 15s between automatic port reclaim attempts
-    private readonly transientPrimaryHealCooldownMs = 5000; // 5s short cooldown on first EADDRINUSE during peer IDE teardown
+    private readonly transientPrimaryHealCooldownMs = 2000; // 2s short cooldown aligned with fastConfirmDelayMs on first EADDRINUSE during peer IDE teardown
     private readonly primaryHealCooldownMs = 60000; // 60s cooldown when primary port remains un-reclaimable (EADDRINUSE)
     private primaryHealCooldownUntil = 0;
     private consecutivePrimaryBindFailures = 0;
@@ -214,6 +214,22 @@ export class TunnelWatchdog {
 
     public getMetrics(): WatchdogMetrics {
         return { ...this.metrics };
+    }
+
+    /**
+     * Synchronize watchdog metrics when an external caller (e.g., runtime mismatch recovery)
+     * successfully starts IngressRelay on the primary port toward a live fallback port.
+     */
+    public adoptActiveRelay(targetPort: number): void {
+        this.metrics.isRelaying = true;
+        this.metrics.activeTunnelPort = targetPort;
+        this.metrics.state = 'HEALTHY';
+        this.metrics.failureKind = 'none';
+        this.metrics.consecutiveFailures = 0;
+        this.metrics.isProlongedOutage = false;
+        this.primaryHealCooldownUntil = 0;
+        this.consecutivePrimaryBindFailures = 0;
+        this.fastConfirmRetries = 0;
     }
 
     /**

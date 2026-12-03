@@ -71,6 +71,7 @@ let isManualProxyBypassed = false;
 let isAutoProxyBypassed = false;
 let lastAppliedProxySignature = '';
 let lastLsRecoveryRestartMs = 0;
+let lastRuntimeMismatchReclaimMs = 0;
 let prevWatchdogState: string | undefined;
 const agyMismatchTracker = new AgyRuntimeMismatchTracker(2, DEFAULT_MISMATCH_CONFIRM_DURATION_MS);
 let lastObservedEffectivePort: number | undefined;
@@ -468,6 +469,34 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                         await Provisioner.restartLanguageServer();
                     } else if (proc && proc.runtimeType === 'agy' && proc.ppid === process.pid) {
                         const suppressWarning = config.get<boolean>(CFG_SUPPRESS_UNREACHABLE_WARNING, false);
+                        const promptAgyMismatchReload = async (currentProxyLabel: string): Promise<void> => {
+                            await persistEffectiveRemotePort(context, port, effectivePort, true);
+                            await Provisioner.syncProxyEnvHelper(host, effectivePort, type).catch(() => {});
+                            logger.log(
+                                `Tunnel Watchdog: AGY runtime (PID ${proc.pid}) is bound to ${currentProxyLabel} while active tunnel is on port ${effectivePort}.`,
+                                false
+                            );
+                            if (suppressWarning || watchdog.isMuted()) {
+                                return;
+                            }
+                            const choice = await vscode.window.showWarningMessage(
+                                `[AG-Wormhole] Antigravity runtime is using ${currentProxyLabel}, but the active tunnel is on port ${effectivePort}. Reload window to reconnect.`,
+                                'Reload Window',
+                                'Mute Session',
+                                "Don't Show Again"
+                            );
+                            if (choice === 'Reload Window') {
+                                await persistEffectiveRemotePort(context, port, effectivePort, true);
+                                await Provisioner.syncProxyEnvHelper(host, effectivePort, type).catch(() => {});
+                                await vscode.commands.executeCommand('workbench.action.reloadWindow');
+                            } else if (choice === 'Mute Session') {
+                                watchdog.muteSession();
+                            } else if (choice === "Don't Show Again") {
+                                await config.update(CFG_SUPPRESS_UNREACHABLE_WARNING, true, vscode.ConfigurationTarget.Global);
+                                watchdog.muteSession();
+                            }
+                        };
+
                         if (proc.proxyPort !== undefined && proc.proxyPort !== effectivePort) {
                             const currentPortL7 = await TunnelManager.checkProxyL7(host, proc.proxyPort, type, 1500);
                             if (currentPortL7.ok) {
@@ -477,43 +506,51 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                                     `Tunnel Watchdog: AGY runtime port ${proc.proxyPort} returned clean EOF (SSH tunnel alive while local proxy restarts); deferring mismatch check.`,
                                     false
                                 );
-                            } else if (agyMismatchTracker.recordMismatch(proc.pid, proc.proxyPort, effectivePort, false)) {
-                                await persistEffectiveRemotePort(context, port, effectivePort, true);
-                                const currentProxyLabel = `port ${proc.proxyPort}`;
-                                logger.log(`Tunnel Watchdog: AGY runtime (PID ${proc.pid}) is bound to ${currentProxyLabel} while active tunnel is on port ${effectivePort}.`, false);
-                                if (!suppressWarning && !watchdog.isMuted()) {
-                                    vscode.window.showWarningMessage(
-                                        `[AG-Wormhole] Antigravity runtime is using ${currentProxyLabel}, but the active tunnel is on port ${effectivePort}. Reload window to reconnect.`,
-                                        'Reload Window',
-                                        'Mute Session'
-                                    ).then(async (choice) => {
-                                        if (choice === 'Reload Window') {
-                                            await persistEffectiveRemotePort(context, port, effectivePort, true);
-                                            vscode.commands.executeCommand('workbench.action.reloadWindow');
-                                        } else if (choice === 'Mute Session') {
-                                            watchdog.muteSession();
+                            } else {
+                                let resolvedInPlace = false;
+                                if (proc.proxyPort === port && !IngressRelay.getInstance().isRelaying()) {
+                                    if (currentPortL7.reason !== 'econnrefused' && Date.now() - lastRuntimeMismatchReclaimMs >= 15000) {
+                                        lastRuntimeMismatchReclaimMs = Date.now();
+                                        await Provisioner.reclaimPort(port, port);
+                                    }
+                                    const fallbackCluster = ALL_FALLBACK_PORT_OFFSETS.map((o) => port + o);
+                                    const healed = await IngressRelay.getInstance().startRelay(port, effectivePort, fallbackCluster);
+                                    if (healed) {
+                                        watchdog.adoptActiveRelay(effectivePort);
+                                        if (autoInject && !isTerminalProxyEffectivelyBypassed()) {
+                                            applyRemoteProxyEnvironment(context, host, port, type);
+                                            await Provisioner.syncProxyEnvHelper(host, port, type).catch(() => {});
                                         }
-                                    });
+                                        await persistEffectiveRemotePort(context, port, port, true);
+                                        lastObservedEffectivePort = port;
+                                        agyMismatchTracker.reset();
+                                        logger.log(
+                                            `Tunnel Watchdog: Self-healed AGY runtime port ${port} via IngressRelay -> ${effectivePort} (no window reload required).`,
+                                            false
+                                        );
+                                        resolvedInPlace = true;
+                                    } else {
+                                        const recheckL7 = await TunnelManager.checkProxyL7(host, port, type, 1500);
+                                        if (recheckL7.ok) {
+                                            agyMismatchTracker.reset();
+                                            resolvedInPlace = true;
+                                        } else if (recheckL7.reason === 'eof') {
+                                            logger.log(
+                                                `Tunnel Watchdog: AGY runtime port ${port} returned clean EOF after relay attempt; deferring mismatch check.`,
+                                                false
+                                            );
+                                            resolvedInPlace = true;
+                                        }
+                                    }
+                                }
+
+                                if (!resolvedInPlace && agyMismatchTracker.recordMismatch(proc.pid, proc.proxyPort, effectivePort, false)) {
+                                    void promptAgyMismatchReload(`port ${proc.proxyPort}`);
                                 }
                             }
                         } else if ((prevWatchdogState === 'DISCONNECTED' || wasAutoBypassed) && !proc.isUsingProxy) {
                             if (agyMismatchTracker.recordMismatch(proc.pid, undefined, effectivePort, true)) {
-                                await persistEffectiveRemotePort(context, port, effectivePort, true);
-                                logger.log(`Tunnel Watchdog: AGY runtime (PID ${proc.pid}) is bound to direct/unproxied while active tunnel is on port ${effectivePort}.`, false);
-                                if (!suppressWarning && !watchdog.isMuted()) {
-                                    vscode.window.showWarningMessage(
-                                        `[AG-Wormhole] Antigravity runtime is using direct/unproxied, but the active tunnel is on port ${effectivePort}. Reload window to reconnect.`,
-                                        'Reload Window',
-                                        'Mute Session'
-                                    ).then(async (choice) => {
-                                        if (choice === 'Reload Window') {
-                                            await persistEffectiveRemotePort(context, port, effectivePort, true);
-                                            vscode.commands.executeCommand('workbench.action.reloadWindow');
-                                        } else if (choice === 'Mute Session') {
-                                            watchdog.muteSession();
-                                        }
-                                    });
-                                }
+                                void promptAgyMismatchReload('direct/unproxied');
                             }
                         } else {
                             agyMismatchTracker.reset();
@@ -779,6 +816,7 @@ async function activateRemote(context: vscode.ExtensionContext, preInjectedPort?
                 }
                 agyMismatchTracker.reset();
                 lastObservedEffectivePort = undefined;
+                lastRuntimeMismatchReclaimMs = 0;
                 await clearPersistedEffectiveRemotePort(context);
                 if (!inject) {
                     clearRemoteProxyEnvironment(context);
@@ -838,6 +876,7 @@ export async function deactivate(): Promise<void> {
     }
     agyMismatchTracker.reset();
     lastObservedEffectivePort = undefined;
+    lastRuntimeMismatchReclaimMs = 0;
     lastPersistedPortState = undefined;
     TunnelWatchdog.getInstance().stop();
     if (isRunningLocally()) {

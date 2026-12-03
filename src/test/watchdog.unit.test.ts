@@ -349,5 +349,44 @@ suite('TunnelWatchdog Unit Tests', () => {
             await new Promise<void>((res) => newPortServer.close(() => res()));
         }
     });
+
+    test('adoptActiveRelay synchronizes healthy relay metrics and clears primary heal cooldown', () => {
+        const watchdog = TunnelWatchdog.getInstance();
+        try {
+            watchdog.resetState();
+            const internals = watchdog as unknown as {
+                primaryHealCooldownUntil: number;
+                consecutivePrimaryBindFailures: number;
+                fastConfirmRetries: number;
+                metrics: {
+                    state: string;
+                    isRelaying?: boolean;
+                    activeTunnelPort?: number;
+                    consecutiveFailures: number;
+                    failureKind?: string;
+                };
+            };
+            internals.primaryHealCooldownUntil = Date.now() + 60000;
+            internals.consecutivePrimaryBindFailures = 3;
+            internals.fastConfirmRetries = 2;
+            internals.metrics.state = 'DEGRADED';
+            internals.metrics.consecutiveFailures = 2;
+            internals.metrics.failureKind = 'tunnel-dead';
+
+            watchdog.adoptActiveRelay(17898);
+
+            const m = watchdog.getMetrics();
+            assert.strictEqual(m.state, 'HEALTHY');
+            assert.strictEqual(m.isRelaying, true);
+            assert.strictEqual(m.activeTunnelPort, 17898);
+            assert.strictEqual(m.consecutiveFailures, 0);
+            assert.strictEqual(m.failureKind, 'none');
+            assert.strictEqual(internals.primaryHealCooldownUntil, 0);
+            assert.strictEqual(internals.consecutivePrimaryBindFailures, 0);
+            assert.strictEqual(internals.fastConfirmRetries, 0);
+        } finally {
+            watchdog.resetState();
+        }
+    });
 });
 

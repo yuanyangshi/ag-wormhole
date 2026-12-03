@@ -272,13 +272,13 @@ export class IngressRelay {
 
         await this.stopRelayInternal();
 
-        for (let bindAttempt = 0; bindAttempt < 10; bindAttempt++) {
+        for (let bindAttempt = 0; bindAttempt < 16; bindAttempt++) {
             const bound = await this.tryBindRelayServer(listenPort, targetPort);
             if (bound) {
                 return true;
             }
-            if (bindAttempt < 9) {
-                await new Promise((r) => setTimeout(r, 50));
+            if (bindAttempt < 15) {
+                await new Promise((r) => setTimeout(r, 75));
             }
         }
         return false;

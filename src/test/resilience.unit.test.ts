@@ -1421,6 +1421,40 @@ suite('Resilience & Stability Unit Tests', function (this: Mocha.Suite) {
         }
     });
 
+    test('IngressRelay absorbs ~650ms EADDRINUSE reload handoff window and binds once port is released', async function (this: Mocha.Context) {
+        this.timeout(10000);
+        const relay = IngressRelay.getInstance();
+
+        const getFreePort = async (): Promise<number> => {
+            const s = net.createServer();
+            await new Promise<void>((res) => s.listen(0, '127.0.0.1', () => res()));
+            const p = (s.address() as net.AddressInfo).port;
+            await new Promise<void>((res) => s.close(() => res()));
+            return p;
+        };
+
+        const listenPort = await getFreePort();
+        const peerOccupier = net.createServer((sock) => sock.destroy());
+        await new Promise<void>((res) => peerOccupier.listen(listenPort, '127.0.0.1', () => res()));
+
+        const targetPort = await getFreePort();
+
+        // Release listenPort after ~650ms (exceeding the old 450ms retry budget and 500ms stopRelayInternal timeout)
+        const releaseTimer = setTimeout(() => {
+            peerOccupier.close();
+        }, 650);
+
+        try {
+            const started = await relay.startRelay(listenPort, targetPort, [targetPort]);
+            assert.strictEqual(started, true);
+            assert.strictEqual(relay.isRelaying(), true);
+        } finally {
+            clearTimeout(releaseTimer);
+            await relay.stopRelay();
+            await new Promise<void>((res) => peerOccupier.close(() => res()));
+        }
+    });
+
     test('IngressRelay.stopRelay resolves promptly with open idle client sockets and allows restart', async function (this: Mocha.Context) {
         this.timeout(10000);
         const relay = IngressRelay.getInstance();
