@@ -35,6 +35,7 @@ export const CFG_WATCHDOG_INTERVAL = 'watchdogInterval';
 export const CFG_AUTO_RECLAIM_PORT = 'autoReclaimPort';
 export const CFG_AUTO_INJECT_TERMINAL_PROXY = 'autoInjectTerminalProxy';
 export const CFG_AUTO_BYPASS_TERMINAL_ON_DISCONNECTED = 'autoBypassTerminalWhenDisconnected';
+export const CFG_AUTO_SYNC_SHELL_PROFILE = 'autoSyncShellProfile';
 export const CFG_SUPPRESS_UNREACHABLE_WARNING = 'suppressUnreachableWarning';
 
 // SSH Include Configuration
@@ -51,7 +52,7 @@ export const SERVER_DIR_NAMES = [
 
 // Defaults
 export const DEFAULT_PROXY_HOST = '127.0.0.1';
-export const DEFAULT_PROXY_PORT = 7895;
+export const DEFAULT_PROXY_PORT = 17895;
 export const DEFAULT_PROXY_TYPE = 'http';
 export const DEFAULT_WATCHDOG_INTERVAL_SEC = 10;
 export const AUTO_REFRESH_INTERVAL_SEC = 30;

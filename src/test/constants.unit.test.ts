@@ -39,8 +39,8 @@ suite('Constants and Branding Validation', () => {
         assert.strictEqual(constants.WORMHOLE_SSH_INCLUDE_LINE, 'Include config.wormhole');
     });
 
-    test('default ports should be standard 7895', () => {
-        assert.strictEqual(constants.DEFAULT_PROXY_PORT, 7895);
+    test('default ports should be standard 17895', () => {
+        assert.strictEqual(constants.DEFAULT_PROXY_PORT, 17895);
         assert.strictEqual(constants.KEEPER_PORT_OFFSET, 3);
         assert.ok(Array.isArray(constants.MAIN_FALLBACK_PORT_OFFSETS));
         assert.ok(!constants.MAIN_FALLBACK_PORT_OFFSETS.includes(constants.KEEPER_PORT_OFFSET));

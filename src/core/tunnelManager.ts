@@ -204,7 +204,7 @@ export class TunnelManager {
     public static async discoverLocalProxyPort(
         preferredPort: number,
         proxyType: string = DEFAULT_PROXY_TYPE,
-        candidatePorts: number[] = [7895, 7890, 7897, 10809, 10808, 2080, 1080]
+        candidatePorts: number[] = [17895, 7895, 7890, 7897, 10809, 10808, 2080, 1080]
     ): Promise<number | null> {
         // 1. Try preferred port first
         if (await TunnelManager.checkPortAvailable('127.0.0.1', preferredPort, 800)) {

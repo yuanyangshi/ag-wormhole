@@ -102,9 +102,9 @@
         },
         "ag-wormhole.localProxyPort": {
           "type": "number",
-          "default": 7895,
+          "default": 17895,
           "scope": "application",
-          "description": "Local proxy port on your computer (e.g. 7895). Only used when enableLocalForwarding is true."
+          "description": "Local proxy port on your computer (e.g. 17895). Only used when enableLocalForwarding is true."
         },
         "ag-wormhole.remoteProxyHost": {
           "type": "string",
@@ -114,7 +114,7 @@
         },
         "ag-wormhole.remoteProxyPort": {
           "type": "number",
-          "default": 7895,
+          "default": 17895,
           "scope": "machine-overridable",
           "description": "The port on the remote server used as the proxy gateway."
         },
@@ -155,6 +155,12 @@
           "default": true,
           "scope": "machine-overridable",
           "description": "Automatically bypass proxy environment variables in remote terminals when the tunnel is disconnected, and restore them when the tunnel recovers."
+        },
+        "ag-wormhole.autoSyncShellProfile": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine-overridable",
+          "description": "Automatically append a managed block to existing remote shell profiles (~/.bashrc, ~/.profile, ~/.bash_profile, ~/.zshrc) to source ~/.ag-wormhole/proxy.env so shells and remote IDE servers always follow the active tunnel port."
         },
         "ag-wormhole.proxyType": {
           "type": "string",

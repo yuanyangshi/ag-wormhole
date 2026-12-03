@@ -80,7 +80,7 @@ flowchart LR
 ## Quick Start
 
 ### Step 1: Local Setup
-1. Ensure your local proxy application (Clash, V2Ray, Mihomo, etc.) is running and listening on the designated port (default: `7890`).
+1. Ensure your local proxy application (Clash, V2Ray, Mihomo, etc.) is running and listening on the designated port (default: `17895`).
 2. Open a local VS Code / Antigravity window.
 3. Open the **AG-Wormhole Dashboard** from the bottom status bar or via command `AG-Wormhole: Show Status Dashboard`.
 4. Ensure **Enable SSH Port Reverse Forwarding** (`enableLocalForwarding`) is toggled ON, and the **Local Proxy Port** matches your proxy software.
@@ -119,13 +119,14 @@ All configurations are scoped under the `ag-wormhole` namespace:
 | Setting Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `ag-wormhole.enableLocalForwarding` | `boolean` | `true` | Automatically manage `~/.ssh/config.wormhole` to reverse forward proxy traffic. |
-| `ag-wormhole.localProxyPort` | `number` | `7890` | Local proxy listening port on your host machine. |
+| `ag-wormhole.localProxyPort` | `number` | `17895` | Local proxy listening port on your host machine. |
 | `ag-wormhole.remoteProxyHost` | `string` | `127.0.0.1` | Remote host address where the reverse tunnel binds. |
-| `ag-wormhole.remoteProxyPort` | `number` | `7890` | Remote ingress port mapped to the local proxy listener. |
+| `ag-wormhole.remoteProxyPort` | `number` | `17895` | Remote ingress port mapped to the local proxy listener. |
 | `ag-wormhole.proxyType` | `string` | `"http"` | Gateway protocol (`http` or `socks5`). |
 | `ag-wormhole.watchdogInterval` | `number` | `10` | Watchdog health probe interval in seconds (3 to 60s). |
 | `ag-wormhole.autoReclaimPort` | `boolean` | `true` | Automatically terminate zombie processes occupying remote port on failure. |
 | `ag-wormhole.autoInjectTerminalProxy` | `boolean` | `true` | Automatically inject proxy environment variables (http_proxy, https_proxy, all_proxy) into remote integrated terminals. |
+| `ag-wormhole.autoSyncShellProfile` | `boolean` | `true` | Automatically append a managed block to existing remote shell profiles (`~/.bashrc`, `~/.profile`, `~/.bash_profile`, `~/.zshrc`) to source `~/.ag-wormhole/proxy.env`. |
 | `ag-wormhole.showStatusOnStartup` | `boolean` | `true` | Show status notification upon connecting to a remote server. |
 
 ---
@@ -133,7 +134,7 @@ All configurations are scoped under the `ag-wormhole` namespace:
 ## Diagnostics & Troubleshooting
 
 Run `AG-Wormhole: Run Link Diagnostics` anytime to execute a 5-point automated verification:
-1. **Local Proxy Gateway**: Probes TCP loopback connectivity on port `7890`.
+1. **Local Proxy Gateway**: Probes TCP loopback connectivity on port `17895`.
 2. **SSH Include Configuration**: Validates `Include config.wormhole` in `~/.ssh/config` and inspects `RemoteForward` syntax.
 3. **Remote Ingress & Zombie Inspection**: Tests endpoint reachability and inspects PID occupancy if port binding fails.
 4. **Linux Kernel TCP KeepAlive Policy**: Audits `/proc/sys/net/ipv4/tcp_keepalive_time` for the 2-hour zombie port hazard.

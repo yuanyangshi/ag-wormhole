@@ -4,7 +4,7 @@
 
 import * as vscode from 'vscode';
 import { ProxyStatus } from '../shared/types';
-import { CMD_SHOW_STATUS_PANEL } from '../shared/constants';
+import { CMD_SHOW_STATUS_PANEL, DEFAULT_PROXY_PORT } from '../shared/constants';
 
 export class StatusBarController implements vscode.Disposable {
     private statusBarItem: vscode.StatusBarItem;
@@ -19,8 +19,8 @@ export class StatusBarController implements vscode.Disposable {
         this.update({
             runningLocation: 'local',
             sshConfigEnabled: false,
-            localProxyPort: 7895,
-            remoteProxyPort: 7895,
+            localProxyPort: DEFAULT_PROXY_PORT,
+            remoteProxyPort: DEFAULT_PROXY_PORT,
             remoteProxyHost: '127.0.0.1',
             localProxyReachable: false,
             remoteProxyReachable: false,

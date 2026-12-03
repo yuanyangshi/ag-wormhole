@@ -17,6 +17,10 @@ const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
 export class Provisioner {
+    public static readonly SHELL_PROFILE_MARKER_START = '# >>> AG-Wormhole Managed Proxy (auto-synced) >>>';
+    public static readonly SHELL_PROFILE_MARKER_END = '# <<< AG-Wormhole Managed Proxy <<<';
+    public static readonly SHELL_PROFILE_FILES = ['.bashrc', '.profile', '.bash_profile', '.zshrc'] as const;
+
     private static cachedLsInfo: { info: LanguageServerProcessInfo; timestamp: number } | null = null;
     private static cachedMgraftcpRunning: { running: boolean; timestamp: number } | null = null;
     private static cachedAgyConfigured: { configured: boolean; timestamp: number } | null = null;
@@ -385,6 +389,138 @@ export class Provisioner {
     }
 
     /**
+     * Build the POSIX-compatible managed shell profile block that sources ~/.ag-wormhole/proxy.env.
+     */
+    public static getManagedShellProfileBlock(): string {
+        return [
+            Provisioner.SHELL_PROFILE_MARKER_START,
+            'if [ -f "$HOME/.ag-wormhole/proxy.env" ]; then',
+            '    . "$HOME/.ag-wormhole/proxy.env"',
+            'fi',
+            Provisioner.SHELL_PROFILE_MARKER_END
+        ].join('\n');
+    }
+
+    /**
+     * Idempotently insert or update the AG-Wormhole managed proxy block in a shell profile string.
+     */
+    public static upsertShellProfileBlock(content: string): string {
+        const block = Provisioner.getManagedShellProfileBlock();
+        const startIdx = content.indexOf(Provisioner.SHELL_PROFILE_MARKER_START);
+        if (startIdx !== -1) {
+            const endIdx = content.indexOf(
+                Provisioner.SHELL_PROFILE_MARKER_END,
+                startIdx + Provisioner.SHELL_PROFILE_MARKER_START.length
+            );
+            if (endIdx !== -1) {
+                const before = content.slice(0, startIdx);
+                const after = content.slice(endIdx + Provisioner.SHELL_PROFILE_MARKER_END.length);
+                const suffix = after.length > 0 ? after : '\n';
+                return `${before}${block}${suffix}`;
+            }
+        }
+
+        if (content.length === 0) {
+            return `${block}\n`;
+        }
+        if (content.endsWith('\n\n') || content.endsWith('\r\n\r\n')) {
+            return `${content}${block}\n`;
+        }
+        if (content.endsWith('\n')) {
+            return `${content}\n${block}\n`;
+        }
+        return `${content}\n\n${block}\n`;
+    }
+
+    /**
+     * Remove the AG-Wormhole managed proxy block from a shell profile string while preserving user lines.
+     */
+    public static removeShellProfileBlock(content: string): string {
+        const startIdx = content.indexOf(Provisioner.SHELL_PROFILE_MARKER_START);
+        if (startIdx === -1) {
+            return content;
+        }
+        const endIdx = content.indexOf(
+            Provisioner.SHELL_PROFILE_MARKER_END,
+            startIdx + Provisioner.SHELL_PROFILE_MARKER_START.length
+        );
+        if (endIdx === -1) {
+            return content;
+        }
+
+        const trimmedBefore = content.slice(0, startIdx).replace(/[\r\n]+$/, '');
+        const trimmedAfter = content.slice(endIdx + Provisioner.SHELL_PROFILE_MARKER_END.length).replace(/^[\r\n]+/, '');
+
+        if (!trimmedBefore && !trimmedAfter) {
+            return '';
+        }
+        if (!trimmedBefore) {
+            return trimmedAfter;
+        }
+        if (!trimmedAfter) {
+            return `${trimmedBefore}\n`;
+        }
+        return `${trimmedBefore}\n${trimmedAfter}`;
+    }
+
+    /**
+     * Atomically synchronize existing shell rc/profile files to source ~/.ag-wormhole/proxy.env.
+     * Never creates new rc files that did not previously exist.
+     */
+    public static async syncShellProfiles(
+        enabled: boolean,
+        homeDir: string = os.homedir()
+    ): Promise<string[]> {
+        const updatedFiles: string[] = [];
+        for (const fileName of Provisioner.SHELL_PROFILE_FILES) {
+            const filePath = path.join(homeDir, fileName);
+            let stat;
+            try {
+                stat = await fs.stat(filePath);
+            } catch {
+                continue;
+            }
+            if (!stat.isFile()) {
+                continue;
+            }
+
+            let raw: string;
+            try {
+                raw = await fs.readFile(filePath, 'utf-8');
+            } catch (err) {
+                logger.log(`Notice: Could not read shell profile ${fileName}: ${err}`, false);
+                continue;
+            }
+
+            const nextContent = enabled
+                ? Provisioner.upsertShellProfileBlock(raw)
+                : Provisioner.removeShellProfileBlock(raw);
+
+            if (nextContent === raw) {
+                continue;
+            }
+
+            const tmpPath = `${filePath}.agw.tmp.${process.pid}.${Date.now()}`;
+            try {
+                await fs.writeFile(tmpPath, nextContent, { encoding: 'utf-8', mode: stat.mode & 0o777 });
+                await fs.rename(tmpPath, filePath);
+                updatedFiles.push(fileName);
+            } catch (err) {
+                await fs.unlink(tmpPath).catch(() => {});
+                logger.log(`Notice: Could not update shell profile ${fileName}: ${err}`, false);
+            }
+        }
+
+        if (updatedFiles.length > 0) {
+            logger.log(
+                `Synchronized shell profile(s) (${enabled ? 'enabled' : 'disabled'}): ${updatedFiles.join(', ')}`,
+                false
+            );
+        }
+        return updatedFiles;
+    }
+
+    /**
      * Generate standalone setup script content
      */
     public static async generateSetupScriptContent(host: string, port: number, proxyType: string, extensionPath: string): Promise<string> {
@@ -413,6 +549,12 @@ done
 BAKS=$(echo -e "$BAKS" | sed '/^$/d')
 
 rm -f "$HOME/.ag-wormhole/proxy.env" "$HOME/.ag-wormhole/proxy.env.tmp."* 2>/dev/null || true
+for RC_FILE in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.zshrc"; do
+    if [ -f "$RC_FILE" ] && grep -q "# >>> AG-Wormhole Managed Proxy (auto-synced) >>>" "$RC_FILE" 2>/dev/null; then
+        RC_TMP="\${RC_FILE}.agw.tmp.$$"
+        sed '/# >>> AG-Wormhole Managed Proxy (auto-synced) >>>/,/# <<< AG-Wormhole Managed Proxy <<</d' "$RC_FILE" > "$RC_TMP" && mv -f "$RC_TMP" "$RC_FILE"
+    fi
+done
 rm -rf /tmp/ag_wormhole_* /tmp/*wormhole*.sh /tmp/wormhole_* 2>/dev/null || true
 
 RESTORED=0
